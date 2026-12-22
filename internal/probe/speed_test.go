@@ -6,8 +6,10 @@ import (
 	"errors"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -24,6 +26,12 @@ type fakeSpeedServer struct {
 	// Cloudflare: 40 ms of fixed processing plus this much per MB received.
 	serverMsPerMB float64
 	uploaded      atomic.Int64
+	// stallBytes, when set, makes the first download of that size trickle
+	// in, spread over stallFor.
+	stallBytes  int64
+	stallFor    time.Duration
+	stalled     atomic.Bool
+	connections atomic.Int64
 }
 
 func (f *fakeSpeedServer) handler() http.Handler {
@@ -42,6 +50,15 @@ func (f *fakeSpeedServer) handler() http.Handler {
 			w.WriteHeader(http.StatusOK)
 			w.(http.Flusher).Flush()
 			time.Sleep(2 * time.Millisecond)
+		}
+		if n > 0 && n == f.stallBytes && f.stalled.CompareAndSwap(false, true) {
+			const chunks = 20
+			for range chunks {
+				_, _ = io.CopyN(w, zeroReader{}, n/chunks)
+				w.(http.Flusher).Flush()
+				time.Sleep(f.stallFor / chunks)
+			}
+			n %= chunks
 		}
 		_, _ = io.CopyN(w, zeroReader{}, n+f.extraBytes)
 	})
@@ -68,7 +85,13 @@ func (zeroReader) Read(p []byte) (int, error) {
 
 func startFakeServer(t *testing.T, f *fakeSpeedServer) string {
 	t.Helper()
-	srv := httptest.NewServer(f.handler())
+	srv := httptest.NewUnstartedServer(f.handler())
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			f.connections.Add(1)
+		}
+	}
+	srv.Start()
 	t.Cleanup(srv.Close)
 	return srv.URL
 }
@@ -157,6 +180,148 @@ func TestSpeedRunNeverExceedsLimits(t *testing.T) {
 	}
 	if res.BytesDown > limits.DownloadBytes || res.BytesUp > limits.UploadBytes {
 		t.Error("limits exceeded")
+	}
+}
+
+// step scripts one transfer: how fast it went, or how it failed.
+type step struct {
+	mbps float64
+	err  error
+}
+
+// ladderScript plays steps in order, deriving each duration from size and
+// rate, and records the sizes asked for ("0" marks a reconnection).
+type ladderScript struct {
+	steps []step
+	sizes []int64
+}
+
+func (l *ladderScript) run(_ context.Context, size int64) (transfer, error) {
+	s := l.steps[0]
+	l.steps = l.steps[1:]
+	l.sizes = append(l.sizes, size)
+	if s.err != nil {
+		return transfer{}, s.err
+	}
+	seconds := float64(size) * 8 / (s.mbps * 1e6)
+	return transfer{bytes: size, mbps: s.mbps, duration: time.Duration(seconds * float64(time.Second))}, nil
+}
+
+func (l *ladderScript) reconnect(context.Context) error {
+	l.sizes = append(l.sizes, 0)
+	return nil
+}
+
+func TestProgressiveRepeatsStalledTransfer(t *testing.T) {
+	const mb = domain.MB
+	failed := errors.New("connection reset")
+	tests := map[string]struct {
+		limit        int64
+		steps        []step
+		wantSizes    []int64
+		wantMbps     float64
+		wantRepeated bool
+		wantCapped   bool
+	}{
+		"stall that passes: the repeat counts and the ladder goes on": {
+			limit:        100 * mb,
+			steps:        []step{{mbps: 50}, {mbps: 200}, {mbps: 400}, {mbps: 38}, {mbps: 500}, {mbps: 550}},
+			wantSizes:    []int64{100_000, mb, 4 * mb, 10 * mb, 0, 10 * mb, 25 * mb},
+			wantMbps:     550,
+			wantRepeated: true,
+			wantCapped:   true,
+		},
+		"slow both times: the link is slow and the result says so": {
+			limit:        100 * mb,
+			steps:        []step{{mbps: 50}, {mbps: 200}, {mbps: 400}, {mbps: 38}, {mbps: 35}},
+			wantSizes:    []int64{100_000, mb, 4 * mb, 10 * mb, 0, 10 * mb},
+			wantMbps:     38,
+			wantRepeated: true,
+		},
+		"steady slow link: nothing collapsed, no data spent twice": {
+			limit:     100 * mb,
+			steps:     []step{{mbps: 900}, {mbps: 38}, {mbps: 38}, {mbps: 38}},
+			wantSizes: []int64{100_000, mb, 4 * mb, 10 * mb},
+			wantMbps:  38,
+		},
+		"no room to repeat within the limit": {
+			limit:     20 * mb,
+			steps:     []step{{mbps: 50}, {mbps: 200}, {mbps: 400}, {mbps: 38}},
+			wantSizes: []int64{100_000, mb, 4 * mb, 10 * mb},
+			wantMbps:  38,
+		},
+		"failed repeat keeps the first measurement": {
+			limit:        100 * mb,
+			steps:        []step{{mbps: 50}, {mbps: 200}, {mbps: 400}, {mbps: 38}, {err: failed}},
+			wantSizes:    []int64{100_000, mb, 4 * mb, 10 * mb, 0, 10 * mb},
+			wantMbps:     38,
+			wantRepeated: true,
+		},
+		"a second stall is not repeated again": {
+			limit:        100 * mb,
+			steps:        []step{{mbps: 50}, {mbps: 200}, {mbps: 400}, {mbps: 38}, {mbps: 500}, {mbps: 40}},
+			wantSizes:    []int64{100_000, mb, 4 * mb, 10 * mb, 0, 10 * mb, 25 * mb},
+			wantMbps:     40,
+			wantRepeated: true,
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			script := &ladderScript{steps: tt.steps}
+			res, err := progressive(t.Context(), tt.limit, time.Second, script.run, script.reconnect)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(script.sizes, tt.wantSizes) {
+				t.Errorf("transfers = %v, want %v", script.sizes, tt.wantSizes)
+			}
+			if res.mbps != tt.wantMbps || res.repeated != tt.wantRepeated || res.capped != tt.wantCapped {
+				t.Errorf("result = %+v, want %v Mbps, repeated %v, capped %v", res, tt.wantMbps, tt.wantRepeated, tt.wantCapped)
+			}
+			if res.used > tt.limit {
+				t.Errorf("used %d bytes, over the limit of %d", res.used, tt.limit)
+			}
+		})
+	}
+}
+
+func TestProgressiveStopsWhenCancelledDuringRepeat(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	script := &ladderScript{steps: []step{{mbps: 50}, {mbps: 200}, {mbps: 400}, {mbps: 38}}}
+	reconnect := func(ctx context.Context) error {
+		cancel()
+		return ctx.Err()
+	}
+	res, err := progressive(ctx, 100*domain.MB, time.Second, script.run, reconnect)
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("error = %v, want context.Canceled", err)
+	}
+	if want := int64(15_100_000); res.used != want {
+		t.Errorf("used = %d, want %d: bytes are charged even when cancelled", res.used, want)
+	}
+}
+
+// TestSpeedRunRepeatsStallOverNewConnection covers the same rule end to end.
+func TestSpeedRunRepeatsStallOverNewConnection(t *testing.T) {
+	fake := &fakeSpeedServer{stallBytes: 4 * domain.MB, stallFor: time.Second}
+	s := Speed{BaseURL: startFakeServer(t, fake), Target: 500 * time.Millisecond}
+
+	res, err := s.Run(t.Context(), domain.TransferLimits{DownloadBytes: 10 * domain.MB, UploadBytes: 2 * domain.MB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := int64(9_100_000); res.BytesDown != want || !res.DownloadRepeated {
+		t.Errorf("BytesDown = %d, repeated = %v; want %d with the 4 MB transfer repeated", res.BytesDown, res.DownloadRepeated, want)
+	}
+	if res.DownloadMbps < 100 {
+		t.Errorf("DownloadMbps = %v: the stall was taken for the speed of the link", res.DownloadMbps)
+	}
+	if res.UploadRepeated {
+		t.Error("the upload did not stall")
+	}
+	// Three idle-latency samples, the test's connection and the new one.
+	if got := fake.connections.Load(); got != samples+2 {
+		t.Errorf("connections = %d, want %d", got, samples+2)
 	}
 }
 

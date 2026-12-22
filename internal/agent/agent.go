@@ -505,7 +505,8 @@ func (a *Agent) runSpeedTest(ctx context.Context, network domain.Network, netID 
 		a.log.Error("save speed test failed", "error", err)
 	}
 	a.log.Info("speed test", "trigger", trigger, "down_mbps", out.Result.DownloadMbps,
-		"up_mbps", out.Result.UploadMbps, "bytes", out.Result.BytesUsed())
+		"up_mbps", out.Result.UploadMbps, "bytes", out.Result.BytesUsed(),
+		"down_repeated", out.Result.DownloadRepeated, "up_repeated", out.Result.UploadRepeated)
 	result := out.Result
 	a.updateStatus(func(s *Status) { s.LastSpeed, s.SpeedNotice = &result, "" })
 }

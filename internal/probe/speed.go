@@ -25,6 +25,16 @@ const CloudflareURL = "https://speed.cloudflare.com"
 // connection wastes nothing, grow until one transfer lasts long enough.
 var transferLadder = [...]int64{100_000, 1 * domain.MB, 4 * domain.MB, 10 * domain.MB, 25 * domain.MB, 50 * domain.MB}
 
+const (
+	// stallShare: a transfer slower than this share of what the same test had
+	// already reached is a stall. TCP only gets faster as transfers grow, so
+	// a healthy link never looks like this.
+	stallShare = 0.5
+	// minReferenceBytes: a smaller transfer may sit whole in the socket
+	// buffers, so its rate says nothing about the link.
+	minReferenceBytes = 1 * domain.MB
+)
+
 // ErrServer means the speed test server answered something unexpected.
 var ErrServer = errors.New("speed test server error")
 
@@ -84,8 +94,9 @@ func (s Speed) Run(ctx context.Context, limits domain.TransferLimits) (domain.Sp
 		return result, err
 	}
 
-	down, err := r.progressive(ctx, limits.DownloadBytes, r.download)
-	result.DownloadMbps, result.BytesDown, result.DownloadCapped = down.mbps, down.used, down.capped
+	down, err := progressive(ctx, limits.DownloadBytes, r.target, r.download, r.reconnect)
+	result.DownloadMbps, result.BytesDown = down.mbps, down.used
+	result.DownloadCapped, result.DownloadRepeated = down.capped, down.repeated
 	if err != nil {
 		return result, fmt.Errorf("download: %w", err)
 	}
@@ -94,10 +105,11 @@ func (s Speed) Run(ctx context.Context, limits domain.TransferLimits) (domain.Sp
 	if err != nil {
 		return result, fmt.Errorf("upload: %w", err)
 	}
-	up, err := r.progressive(ctx, limits.UploadBytes, func(ctx context.Context, size int64) (transfer, error) {
+	up, err := progressive(ctx, limits.UploadBytes, r.target, func(ctx context.Context, size int64) (transfer, error) {
 		return r.upload(ctx, size, overhead)
-	})
-	result.UploadMbps, result.BytesUp, result.UploadCapped = up.mbps, up.used, up.capped
+	}, r.reconnect)
+	result.UploadMbps, result.BytesUp = up.mbps, up.used
+	result.UploadCapped, result.UploadRepeated = up.capped, up.repeated
 	if err != nil {
 		return result, fmt.Errorf("upload: %w", err)
 	}
@@ -164,15 +176,25 @@ type transfer struct {
 }
 
 type ladderResult struct {
-	mbps   float64
-	used   int64
-	capped bool
+	mbps     float64
+	used     int64
+	capped   bool
+	repeated bool
 }
 
 // progressive walks the transfer ladder while the next step fits in limit,
 // stopping at the first transfer that lasts at least the target duration.
-func (r *runner) progressive(ctx context.Context, limit int64, run func(context.Context, int64) (transfer, error)) (ladderResult, error) {
+//
+// That last transfer is the result, so a passing stall in it would be taken
+// for the speed of the link. When it stalls, it is repeated once over a new
+// connection, if limit allows, and the faster of the two counts: a stall only
+// ever slows a transfer, while a slow link is slow both times.
+func progressive(
+	ctx context.Context, limit int64, target time.Duration,
+	run func(context.Context, int64) (transfer, error), reconnect func(context.Context) error,
+) (ladderResult, error) {
 	var res ladderResult
+	var fastest float64 // best rate so far, from transfers big enough to trust
 	for _, size := range transferLadder {
 		if res.used+size > limit {
 			res.capped = true
@@ -183,13 +205,42 @@ func (r *runner) progressive(ctx context.Context, limit int64, run func(context.
 		if err != nil {
 			return res, err
 		}
+		stalled := t.duration >= target && t.mbps < stallShare*fastest
+		if stalled && !res.repeated && res.used+size <= limit {
+			res.repeated = true
+			again, err := repeat(ctx, size, run, reconnect)
+			res.used += again.bytes
+			if ctx.Err() != nil {
+				return res, ctx.Err()
+			}
+			// If the repeat failed, the first measurement stands: dropping it
+			// would hide a link that is really in trouble.
+			if err == nil && again.mbps > t.mbps {
+				t = again
+			}
+		}
 		res.mbps = t.mbps
-		if t.duration >= r.target {
+		if t.duration >= target {
 			return res, nil
+		}
+		if size >= minReferenceBytes {
+			fastest = max(fastest, t.mbps)
 		}
 	}
 	res.capped = true // even the largest transfer was quicker than the target
 	return res, nil
+}
+
+// repeat runs a transfer again over a new connection. On the old one, TCP
+// would still be holding back because of the stall.
+func repeat(
+	ctx context.Context, size int64,
+	run func(context.Context, int64) (transfer, error), reconnect func(context.Context) error,
+) (transfer, error) {
+	if err := reconnect(ctx); err != nil {
+		return transfer{}, err
+	}
+	return run(ctx, size)
 }
 
 // samples is how many times each short calibration is repeated; the minimum
@@ -246,6 +297,13 @@ func (r *runner) warmUp(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("connect: %w", err)
 	}
 	return serverLabel(resp.Header, r.base.Hostname()), nil
+}
+
+// reconnect replaces the warm connection with a new one, already open.
+func (r *runner) reconnect(ctx context.Context) error {
+	r.client.CloseIdleConnections()
+	_, err := r.warmUp(ctx)
+	return err
 }
 
 // uploadTiming is the fixed cost of an upload, measured with empty uploads,
