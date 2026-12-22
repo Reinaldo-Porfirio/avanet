@@ -74,6 +74,15 @@ func (h *harness) measure(at time.Time) {
 	}
 }
 
+// measureWeek records a round on each of the minRecentDays days before at, as
+// a computer in regular use has.
+func (h *harness) measureWeek(at time.Time) {
+	h.t.Helper()
+	for offset := 1; offset <= minRecentDays; offset++ {
+		h.measure(at.AddDate(0, 0, -offset))
+	}
+}
+
 func (h *harness) tick(at time.Time) {
 	h.t.Helper()
 	if err := h.svc.Tick(context.Background(), at); err != nil {
@@ -306,6 +315,7 @@ func TestTickPrunesOldRawData(t *testing.T) {
 	recent := now.AddDate(0, 0, -retentionDays+1)
 	h.measure(old)
 	h.measure(recent)
+	h.measureWeek(now)
 	h.tick(now)
 
 	check := func(at time.Time, want bool) {
@@ -317,4 +327,99 @@ func TestTickPrunesOldRawData(t *testing.T) {
 	}
 	check(old, false)
 	check(recent, true)
+}
+
+// Notifications turned off in Windows, or broken for any reason, for months.
+func TestFailedNotificationDoesNotStopTheCleanup(t *testing.T) {
+	h := newHarness(t)
+	now := date(9, 9, 0)
+	old := now.AddDate(0, 0, -retentionDays-1)
+	h.measure(old)
+	h.measureWeek(now)
+	h.notifier.err = errors.New("toast failed")
+
+	if err := h.svc.Tick(context.Background(), now); err == nil {
+		t.Error("failure not reported")
+	}
+	kept, err := h.db.HasMeasurements(context.Background(), old.Add(-time.Minute), old.Add(time.Minute))
+	if err != nil || kept {
+		t.Errorf("old raw data kept = %v, err = %v: the database would grow forever", kept, err)
+	}
+}
+
+func TestClockCorrectedAfterFailureDoesNotDelayReports(t *testing.T) {
+	h := newHarness(t)
+	h.measure(date(4, 20, 0))
+	h.notifier.err = errors.New("toast failed")
+	if err := h.svc.Tick(context.Background(), date(5, 9, 0).AddDate(3, 0, 0)); err != nil {
+		t.Fatal(err) // nothing to announce there
+	}
+	h.svc.retryAt = date(5, 9, 0).AddDate(3, 0, 0) // failed while the clock was years ahead
+	h.notifier.err = nil
+	h.tick(date(5, 9, 0))
+	if len(h.notifier.titles) != 1 {
+		t.Errorf("notified %d times after the clock was corrected, want 1", len(h.notifier.titles))
+	}
+}
+
+// A dead motherboard battery makes the computer start years ahead for a while.
+func TestClockYearsAheadDoesNotDeleteTheHistory(t *testing.T) {
+	h := newHarness(t)
+	measured := date(4, 20, 0)
+	h.measure(measured)
+	future := date(5, 9, 0).AddDate(3, 0, 0)
+	h.measure(future.Add(-time.Minute))
+	h.tick(future)
+
+	kept, err := h.db.HasMeasurements(context.Background(), measured.Add(-time.Minute), measured.Add(time.Minute))
+	if err != nil || !kept {
+		t.Errorf("kept = %v, err = %v: a wrong clock deleted the measurements", kept, err)
+	}
+}
+
+func TestDamagedReportIsRebuilt(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	now := date(5, 9, 0)
+	h.measure(date(4, 20, 0))
+	h.tick(now)
+	damage := func() {
+		t.Helper()
+		if err := h.db.SaveDailyReport(ctx, &storage.StoredReport{Day: "2026-11-04", Profile: domain.ProfileBasic,
+			Version: analysis.Version, JSON: `{"version":`, GeneratedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	damage()
+	if days, err := h.svc.Days(ctx, now); err != nil || len(days) != 1 {
+		t.Errorf("days = %+v, err = %v: one damaged report hides the whole list", days, err)
+	}
+	if _, err := h.svc.Load(ctx, "2026-11-04", now); err != nil {
+		t.Errorf("load: %v; the raw data is there to rebuild it", err)
+	}
+
+	// Months later the raw data is gone: that day is lost, the others are not.
+	damage()
+	later := now.AddDate(0, 0, retentionDays+2)
+	if err := h.db.PruneRawData(ctx, later); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.svc.Insights(ctx, "2026-11-06", later, 500, 0); err != nil {
+		t.Errorf("insights: %v; one damaged report hides every other day", err)
+	}
+}
+
+// Only `avanet speedtest` ran that day, with the agent closed.
+func TestDayWithOnlySpeedTestsIsListed(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	result := domain.SpeedResult{Start: date(4, 20, 0), Server: "x", DownloadMbps: 500, UploadMbps: 100}
+	if err := h.db.SaveSpeedTest(ctx, 0, storage.TriggerManual, &result); err != nil {
+		t.Fatal(err)
+	}
+	days, err := h.svc.Days(ctx, date(5, 9, 0))
+	if err != nil || len(days) != 1 {
+		t.Errorf("days = %+v, err = %v; want the day of the test", days, err)
+	}
 }

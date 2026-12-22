@@ -25,15 +25,25 @@ const (
 	// A pause longer than gapFactor intervals means the computer slept or
 	// hibernated: a new session starts, and it is not counted as an outage.
 	gapFactor = 3
+	// speedRetryDelay is the wait before the single new attempt of an automatic
+	// speed test that failed. Without it, one bad moment would leave the
+	// profile's whole interval, up to hours, without a speed measurement.
+	speedRetryDelay = 15 * time.Minute
 )
 
 // Sources are the measurements the agent combines.
 type Sources struct {
 	Network func() (domain.Network, error)
 	WiFi    func() (domain.WiFi, error)
-	Latency func(ctx context.Context, gateway netip.Addr, targets []probe.Target) (probe.Round, error)
-	Speed   SpeedRunner
+	Latency LatencyProbe
+	// Web measures the same targets over HTTPS. It is asked only when no ping
+	// is answered, to tell an outage from a network that blocks pings.
+	Web   LatencyProbe
+	Speed SpeedRunner
 }
+
+// LatencyProbe measures the router (when gateway is valid) and the targets.
+type LatencyProbe func(ctx context.Context, gateway netip.Addr, targets []probe.Target) (probe.Round, error)
 
 // Store is the persistence the agent needs (implemented by *storage.DB).
 type Store interface {
@@ -122,23 +132,26 @@ type Agent struct {
 	pending *settingsUpdate
 
 	// Loop state, only touched by Run's goroutine.
-	session     int64
-	lastBeat    time.Time
+	session     int64         // 0: the next heartbeat starts one
+	lastSeen    time.Time     // latest heartbeat, stored or not
+	lastSaved   time.Time     // latest heartbeat the database accepted
 	gapInterval time.Duration // base of the sleep detection
-	outages     *domain.OutageDetector
-	outageID    int64 // open outage row, 0 if none
+	outages     *outageLog
+	pingless    int // consecutive rounds without pings but with web access
 	degradation domain.DegradationDetector
 	lastSpeed   time.Time // latest automatic speed test
+	retrySpeed  time.Time // when to repeat one that failed; zero if none did
 }
 
 // New validates the configuration and returns an agent ready to Run.
-func New(cfg *Config, src Sources, store Store) (*Agent, error) {
+func New(cfg *Config, sources *Sources, store Store) (*Agent, error) {
+	src := *sources // the agent changes its own copy
 	switch {
 	case cfg.Profile.LightInterval <= 0 || cfg.Profile.SpeedInterval <= 0:
 		return nil, fmt.Errorf("invalid profile intervals: %+v", cfg.Profile)
 	case cfg.Logger == nil:
 		return nil, errors.New("agent needs a logger")
-	case src.Network == nil || src.WiFi == nil || src.Latency == nil || src.Speed.Run == nil || src.Speed.Counters == nil:
+	case src.Network == nil || src.WiFi == nil || src.Latency == nil || src.Web == nil || src.Speed.Run == nil || src.Speed.Counters == nil:
 		return nil, errors.New("agent needs every measurement source")
 	case store == nil:
 		return nil, errors.New("agent needs a store")
@@ -154,7 +167,7 @@ func New(cfg *Config, src Sources, store Store) (*Agent, error) {
 	src.Speed.Usage = store
 	src.Speed.Now = clock.Now
 
-	outages, err := domain.NewOutageDetector(outageThreshold)
+	outages, err := newOutageLog(store, cfg.Logger)
 	if err != nil {
 		return nil, err
 	}
@@ -233,7 +246,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	if err := a.recoverPreviousRun(ctx); err != nil {
 		return err
 	}
-	if err := a.startSession(ctx, a.clock.Now()); err != nil {
+	if err := a.beat(ctx, a.clock.Now()); err != nil {
 		return err
 	}
 	last, ok, err := a.store.LastSpeedTest(ctx)
@@ -284,20 +297,11 @@ func (a *Agent) recoverPreviousRun(ctx context.Context) error {
 	return a.store.CloseOpenOutages(ctx, last)
 }
 
-func (a *Agent) startSession(ctx context.Context, at time.Time) error {
-	id, err := a.store.StartSession(ctx, at)
-	if err != nil {
-		return err
-	}
-	a.session, a.lastBeat = id, at
-	return nil
-}
-
+// round measures everything once. A failed write is reported but does not end
+// the round: the agent keeps watching the connection, and what must not be
+// lost (outages) is written later.
 func (a *Agent) round(ctx context.Context) error {
-	now := a.clock.Now()
-	if err := a.handleGap(ctx, now); err != nil {
-		return err
-	}
+	_, saveErr := a.checkpoint(ctx)
 
 	network, netErr := a.src.Network()
 	if netErr != nil && !errors.Is(netErr, netinfo.ErrNoConnection) {
@@ -306,28 +310,30 @@ func (a *Agent) round(ctx context.Context) error {
 	var netID storage.NetworkID
 	if netErr == nil {
 		var err error
-		if netID, err = a.recordNetwork(ctx, network, now); err != nil {
-			return err
-		}
+		netID, err = a.recordNetwork(ctx, network, a.clock.Now())
+		saveErr = errors.Join(saveErr, err)
 	}
 
-	round, err := a.src.Latency(ctx, network.Gateway, probe.InternetTargets())
+	round, reachable, err := a.probeLatency(ctx, network.Gateway)
 	if err != nil {
-		return err
+		return errors.Join(saveErr, err)
 	}
-	if err := a.store.SaveLatency(ctx, round.Start, netID, toSamples(round)); err != nil {
-		return err
+	paused, err := a.checkpoint(ctx)
+	saveErr = errors.Join(saveErr, err)
+	if paused {
+		return saveErr // the computer slept mid-round: its numbers mean nothing
 	}
+	saveErr = errors.Join(saveErr,
+		a.store.SaveLatency(ctx, round.Start, netID, toSamples(round)),
+		a.outages.observe(round.Start, reachable, netID),
+		a.outages.flush(ctx))
 
-	best, reachable := round.Best()
-	if err := a.trackOutage(ctx, round.Start, reachable, netID); err != nil {
-		return err
-	}
-	degraded := a.degradation.Observe(round.Start, best.Stats.Median, reachable)
+	best, answered := round.Best()
+	degraded := a.degradation.Observe(round.Start, best.Stats.Median, answered)
 	a.updateStatus(func(s *Status) {
-		s.At, s.Network, s.Outage = round.Start, network, a.outageID != 0
+		s.At, s.Network, s.Outage = round.Start, network, a.outages.ongoing()
 		s.Internet, s.BestTarget, s.Quality = best.Stats, best.Target.Name, domain.QuickQuality(best.Stats)
-		if !reachable {
+		if !answered {
 			s.Quality = domain.QualityPoor
 		}
 		s.HasGateway = round.Gateway != nil
@@ -336,10 +342,9 @@ func (a *Agent) round(ctx context.Context) error {
 		}
 	})
 
-	if err := a.beat(ctx, a.clock.Now()); err != nil {
-		return err
-	}
-	if netErr == nil && reachable {
+	// While the database refuses writes, a speed test could not be charged to
+	// the data budget, so none runs.
+	if netErr == nil && reachable && saveErr == nil {
 		a.maybeSpeedTest(ctx, network, netID, degraded)
 	}
 	if a.cfg.OnRound != nil {
@@ -351,31 +356,86 @@ func (a *Agent) round(ctx context.Context) error {
 			a.log.Error("daily report failed", "error", err)
 		}
 	}
-	return nil
+	return saveErr
 }
 
-// handleGap starts a new session after sleep or hibernation. The pause is
-// neither coverage nor an outage: an ongoing outage ends at the last beat.
-func (a *Agent) handleGap(ctx context.Context, now time.Time) error {
-	interval := a.gapInterval
-	a.gapInterval = a.cfg.Profile.LightInterval
-	if now.Sub(a.lastBeat) <= gapFactor*interval {
-		return nil
+// probeLatency measures one round and reports whether the internet is
+// reachable. Pings that nobody answers mean an outage only if the web does not
+// answer either: some company, school and VPN networks block just the pings.
+func (a *Agent) probeLatency(ctx context.Context, gateway netip.Addr) (round probe.Round, reachable bool, err error) {
+	round, err = a.src.Latency(ctx, gateway, probe.InternetTargets())
+	if err != nil {
+		return probe.Round{}, false, err
 	}
-	a.log.Info("monitoring gap detected (sleep or hibernation)", "since", a.lastBeat, "gap", now.Sub(a.lastBeat).Round(time.Second))
-	if a.outageID != 0 {
-		if err := a.store.EndOutage(ctx, a.outageID, a.lastBeat); err != nil {
-			return err
+	if round.InternetReachable() {
+		a.pingless = 0
+		return round, true, nil
+	}
+
+	web, err := a.src.Web(ctx, netip.Addr{}, probe.InternetTargets())
+	if err != nil {
+		return probe.Round{}, false, err
+	}
+	if !web.InternetReachable() {
+		return round, false, nil
+	}
+	// The first such round may be a real burst of loss, and is kept as such.
+	// From the second on, the network blocks pings and the web is the measure.
+	a.pingless++
+	if a.pingless >= outageThreshold {
+		if a.pingless == outageThreshold {
+			a.log.Info("this network does not answer pings; measuring latency over HTTPS")
 		}
-		a.outageID = 0
+		round.Internet = web.Internet
 	}
-	outages, err := domain.NewOutageDetector(outageThreshold)
+	return round, true, nil
+}
+
+// checkpoint records that the agent is alive now, or that it was paused since
+// the last checkpoint. A pause (sleep, hibernation, the clock being changed)
+// is neither coverage nor an outage: an ongoing outage ends when last seen.
+func (a *Agent) checkpoint(ctx context.Context) (paused bool, err error) {
+	now := a.clock.Now()
+	if gap := wallTime(a.lastSeen, now); a.isPause(gap) {
+		paused = true
+		a.log.Info("monitoring gap detected (sleep, hibernation or clock change)", "since", a.lastSeen, "gap", gap.Round(time.Second))
+		a.outages.interrupt(a.lastSeen)
+		a.session = 0
+	}
+	return paused, a.beat(ctx, now)
+}
+
+// beat extends the session, or starts one when there is none or the database
+// refused the heartbeats for so long that extending it would claim coverage
+// of a period in which nothing was recorded.
+func (a *Agent) beat(ctx context.Context, at time.Time) (err error) {
+	if a.session != 0 && a.isPause(wallTime(a.lastSaved, at)) {
+		a.session = 0
+	}
+	a.lastSeen, a.gapInterval = at, a.cfg.Profile.LightInterval
+
+	if a.session == 0 {
+		a.session, err = a.store.StartSession(ctx, at)
+	} else {
+		err = a.store.Beat(ctx, a.session, at)
+	}
 	if err != nil {
 		return err
 	}
-	a.outages = outages
-	return a.startSession(ctx, now)
+	a.lastSaved = at
+	return nil
 }
+
+// isPause reports whether so much time between two heartbeats, in either
+// direction, means the monitoring stopped or the clock was changed.
+func (a *Agent) isPause(elapsed time.Duration) bool {
+	return elapsed.Abs() > gapFactor*a.gapInterval
+}
+
+// wallTime is the time between two moments on the computer's clock. Go's
+// time.Now also carries a monotonic reading, which Sub prefers and which would
+// hide a change of the clock; Round(0) removes it.
+func wallTime(from, to time.Time) time.Duration { return to.Round(0).Sub(from.Round(0)) }
 
 func (a *Agent) recordNetwork(ctx context.Context, network domain.Network, now time.Time) (storage.NetworkID, error) {
 	var wifi *domain.WiFi
@@ -403,40 +463,6 @@ func (a *Agent) recordNetwork(ctx context.Context, network domain.Network, now t
 	return id, nil
 }
 
-func (a *Agent) trackOutage(ctx context.Context, at time.Time, reachable bool, netID storage.NetworkID) error {
-	event, err := a.outages.Observe(at, reachable)
-	if err != nil {
-		return err
-	}
-	switch event.Kind {
-	case domain.OutageStarted:
-		a.log.Warn("internet outage started", "since", event.Outage.Start)
-		id, err := a.store.StartOutage(ctx, netID, event.Outage.Start)
-		if err != nil {
-			return err
-		}
-		a.outageID = id
-	case domain.OutageEnded:
-		a.log.Info("internet outage ended", "duration", event.Outage.End.Sub(event.Outage.Start).Round(time.Second))
-		if a.outageID != 0 {
-			if err := a.store.EndOutage(ctx, a.outageID, event.Outage.End); err != nil {
-				return err
-			}
-		}
-		a.outageID = 0
-	case domain.OutageNoChange:
-	}
-	return nil
-}
-
-func (a *Agent) beat(ctx context.Context, at time.Time) error {
-	if err := a.store.Beat(ctx, a.session, at); err != nil {
-		return err
-	}
-	a.lastBeat = at
-	return nil
-}
-
 // maybeSpeedTest runs a scheduled or adaptive test when one is due.
 func (a *Agent) maybeSpeedTest(ctx context.Context, network domain.Network, netID storage.NetworkID, degraded bool) {
 	now := a.clock.Now()
@@ -454,8 +480,9 @@ func (a *Agent) maybeSpeedTest(ctx context.Context, network domain.Network, netI
 		RemainingBytes: a.src.Speed.Budget.Daily(class) - used, TestCost: limits.Total(),
 		EndOfDay: domain.EndOfLocalDay(now),
 	})
+	retry := !a.retrySpeed.IsZero() && !now.Before(a.retrySpeed)
 	switch {
-	case !now.Before(next):
+	case !now.Before(next) || retry:
 		a.runSpeedTest(ctx, network, netID, storage.TriggerScheduled)
 	case degraded:
 		a.log.Info("latency degraded; running an extra speed test", "baseline", a.degradation.Baseline())
@@ -477,14 +504,17 @@ func (a *Agent) runManualSpeed(ctx context.Context) {
 }
 
 func (a *Agent) runSpeedTest(ctx context.Context, network domain.Network, netID storage.NetworkID, trigger storage.SpeedTrigger) {
+	// The test takes long enough for the computer to sleep in the middle of it.
+	a.logCheckpoint(ctx)
 	startedAt := a.clock.Now()
 	a.updateStatus(func(s *Status) { s.SpeedRunning = true })
 	out, err := a.src.Speed.Measure(ctx, network, nil)
 	a.updateStatus(func(s *Status) { s.SpeedRunning = false })
+	if a.logCheckpoint(ctx) && err == nil {
+		err = errPaused
+	}
 	if trigger != storage.TriggerManual {
-		// The schedule follows the agent's clock. Even a failed attempt moves
-		// it, so a broken server is not hammered every round.
-		a.lastSpeed = startedAt
+		a.scheduleAfter(startedAt, err)
 	}
 	switch {
 	case errors.Is(err, domain.ErrMobileDataDisabled):
@@ -511,6 +541,29 @@ func (a *Agent) runSpeedTest(ctx context.Context, network domain.Network, netID 
 	a.updateStatus(func(s *Status) { s.LastSpeed, s.SpeedNotice = &result, "" })
 }
 
+// errPaused discards a speed test during which the computer slept.
+var errPaused = errors.New("the computer slept during the test")
+
+// logCheckpoint is checkpoint for the places that cannot return its error.
+func (a *Agent) logCheckpoint(ctx context.Context) (paused bool) {
+	paused, err := a.checkpoint(ctx)
+	if err != nil && ctx.Err() == nil {
+		a.log.Error("heartbeat failed", "error", err)
+	}
+	return paused
+}
+
+// scheduleAfter moves the schedule after an automatic test. Even a failed one
+// moves it, so a broken server is not hammered every round; the first failure
+// in a row earns one early retry.
+func (a *Agent) scheduleAfter(startedAt time.Time, err error) {
+	wasRetry := !a.retrySpeed.IsZero()
+	a.lastSpeed, a.retrySpeed = startedAt, time.Time{}
+	if err != nil && !wasRetry {
+		a.retrySpeed = startedAt.Add(speedRetryDelay)
+	}
+}
+
 func (a *Agent) setSpeedNotice(msg string) {
 	a.updateStatus(func(s *Status) { s.SpeedNotice = msg })
 }
@@ -521,12 +574,13 @@ func (a *Agent) updateStatus(change func(*Status)) {
 	change(&a.status)
 }
 
-// shutdown records the final heartbeat. It runs after cancellation, so it
-// detaches from ctx with a short deadline of its own.
+// shutdown records the final heartbeat and any outage still in memory. It runs
+// after cancellation, so it detaches from ctx with a short deadline of its own.
 func (a *Agent) shutdown(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), accountingTimeout)
 	defer cancel()
-	if err := a.beat(ctx, a.clock.Now()); err != nil {
+	_, err := a.checkpoint(ctx)
+	if err := errors.Join(err, a.outages.flush(ctx)); err != nil {
 		a.log.Error("final heartbeat failed", "error", err)
 	}
 	a.log.Info("monitoring stopped")

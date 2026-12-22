@@ -35,23 +35,13 @@ func NextSpeedTest(s SpeedSchedule) time.Time {
 		spacing = max(spacing, needed)
 	}
 
-	if s.Last.IsZero() {
+	// A last test in the future was dated by a clock that has since been
+	// corrected: it says nothing about when the next one is due.
+	if s.Last.IsZero() || s.Last.After(s.Now) {
 		return s.Now
 	}
 	if next := s.Last.Add(spacing); next.After(s.Now) {
 		return next
 	}
 	return s.Now
-}
-
-// EndOfLocalDay returns the next local midnight after t.
-func EndOfLocalDay(t time.Time) time.Time {
-	y, m, d := t.Date()
-	return time.Date(y, m, d+1, 0, 0, 0, 0, t.Location())
-}
-
-// StartOfLocalDay returns the local midnight that starts t's day.
-func StartOfLocalDay(t time.Time) time.Time {
-	y, m, d := t.Date()
-	return time.Date(y, m, d, 0, 0, 0, 0, t.Location())
 }

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strconv"
 	"sync/atomic"
@@ -28,10 +29,15 @@ type fakeSpeedServer struct {
 	uploaded      atomic.Int64
 	// stallBytes, when set, makes the first download of that size trickle
 	// in, spread over stallFor.
-	stallBytes  int64
-	stallFor    time.Duration
-	stalled     atomic.Bool
+	stallBytes int64
+	stallFor   time.Duration
+	stalled    atomic.Bool
+	// hangs is how many transfers of hangBytes stop halfway, in silence, until
+	// the client gives up.
+	hangBytes   int64
+	hangs       atomic.Int64
 	connections atomic.Int64
+	closed      chan struct{} // closed when the test ends
 }
 
 func (f *fakeSpeedServer) handler() http.Handler {
@@ -51,6 +57,12 @@ func (f *fakeSpeedServer) handler() http.Handler {
 			w.(http.Flusher).Flush()
 			time.Sleep(2 * time.Millisecond)
 		}
+		if f.hang(n) {
+			_, _ = io.CopyN(w, zeroReader{}, n/2)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			return
+		}
 		if n > 0 && n == f.stallBytes && f.stalled.CompareAndSwap(false, true) {
 			const chunks = 20
 			for range chunks {
@@ -63,6 +75,11 @@ func (f *fakeSpeedServer) handler() http.Handler {
 		_, _ = io.CopyN(w, zeroReader{}, n+f.extraBytes)
 	})
 	mux.HandleFunc("POST /__up", func(w http.ResponseWriter, r *http.Request) {
+		if f.hang(r.ContentLength) {
+			_, _ = io.CopyN(io.Discard, r.Body, r.ContentLength/2)
+			<-f.closed
+			return
+		}
 		n, _ := io.Copy(io.Discard, r.Body)
 		f.uploaded.Add(n)
 		if f.serverMsPerMB > 0 {
@@ -76,6 +93,11 @@ func (f *fakeSpeedServer) handler() http.Handler {
 	return mux
 }
 
+// hang reports whether a transfer of n bytes is one that must hang.
+func (f *fakeSpeedServer) hang(n int64) bool {
+	return n > 0 && n == f.hangBytes && f.hangs.Add(-1) >= 0
+}
+
 type zeroReader struct{}
 
 func (zeroReader) Read(p []byte) (int, error) {
@@ -85,6 +107,7 @@ func (zeroReader) Read(p []byte) (int, error) {
 
 func startFakeServer(t *testing.T, f *fakeSpeedServer) string {
 	t.Helper()
+	f.closed = make(chan struct{})
 	srv := httptest.NewUnstartedServer(f.handler())
 	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
 		if state == http.StateNew {
@@ -92,7 +115,10 @@ func startFakeServer(t *testing.T, f *fakeSpeedServer) string {
 		}
 	}
 	srv.Start()
-	t.Cleanup(srv.Close)
+	t.Cleanup(func() {
+		close(f.closed)
+		srv.Close()
+	})
 	return srv.URL
 }
 
@@ -183,10 +209,12 @@ func TestSpeedRunNeverExceedsLimits(t *testing.T) {
 	}
 }
 
-// step scripts one transfer: how fast it went, or how it failed.
+// step scripts one transfer: how fast it went, whether it timed out after
+// receiving bytes, or how it failed.
 type step struct {
-	mbps float64
-	err  error
+	mbps  float64
+	cutAt int64
+	err   error
 }
 
 // ladderScript plays steps in order, deriving each duration from size and
@@ -201,7 +229,10 @@ func (l *ladderScript) run(_ context.Context, size int64) (transfer, error) {
 	l.steps = l.steps[1:]
 	l.sizes = append(l.sizes, size)
 	if s.err != nil {
-		return transfer{}, s.err
+		return transfer{bytes: size / 2}, s.err
+	}
+	if s.cutAt > 0 {
+		return transfer{bytes: s.cutAt, mbps: s.mbps, duration: transferTimeout, cut: true}, nil
 	}
 	seconds := float64(size) * 8 / (s.mbps * 1e6)
 	return transfer{bytes: size, mbps: s.mbps, duration: time.Duration(seconds * float64(time.Second))}, nil
@@ -244,11 +275,41 @@ func TestProgressiveRepeatsStalledTransfer(t *testing.T) {
 			wantSizes: []int64{100_000, mb, 4 * mb, 10 * mb},
 			wantMbps:  38,
 		},
-		"no room to repeat within the limit": {
-			limit:     20 * mb,
+		"no room to repeat the same size: a smaller step is the second look": {
+			limit:        20 * mb,
+			steps:        []step{{mbps: 50}, {mbps: 200}, {mbps: 400}, {mbps: 38}, {mbps: 390}},
+			wantSizes:    []int64{100_000, mb, 4 * mb, 10 * mb, 0, 4 * mb},
+			wantMbps:     390,
+			wantRepeated: true,
+			wantCapped:   true,
+		},
+		"no room to repeat anything worth trusting": {
+			limit:     16 * mb,
 			steps:     []step{{mbps: 50}, {mbps: 200}, {mbps: 400}, {mbps: 38}},
 			wantSizes: []int64{100_000, mb, 4 * mb, 10 * mb},
 			wantMbps:  38,
+		},
+		"hang that passes: the repeat counts and the ladder goes on": {
+			limit:        100 * mb,
+			steps:        []step{{mbps: 50}, {mbps: 200}, {mbps: 400}, {mbps: 1, cutAt: 3 * mb}, {mbps: 500}, {mbps: 520}, {mbps: 550}},
+			wantSizes:    []int64{100_000, mb, 4 * mb, 10 * mb, 0, 10 * mb, 25 * mb, 50 * mb},
+			wantMbps:     550,
+			wantRepeated: true,
+			wantCapped:   true,
+		},
+		"hangs both times: the link really is that bad": {
+			limit:        100 * mb,
+			steps:        []step{{mbps: 50}, {mbps: 200}, {mbps: 400}, {mbps: 1.2, cutAt: 3 * mb}, {mbps: 0.8, cutAt: 2 * mb}},
+			wantSizes:    []int64{100_000, mb, 4 * mb, 10 * mb, 0, 10 * mb},
+			wantMbps:     1.2,
+			wantRepeated: true,
+		},
+		"connection dropped once: the repeat replaces the failure": {
+			limit:        100 * mb,
+			steps:        []step{{mbps: 50}, {mbps: 200}, {err: failed}, {mbps: 400}, {mbps: 38}},
+			wantSizes:    []int64{100_000, mb, 4 * mb, 0, 4 * mb, 10 * mb},
+			wantMbps:     38,
+			wantRepeated: true,
 		},
 		"failed repeat keeps the first measurement": {
 			limit:        100 * mb,
@@ -280,6 +341,38 @@ func TestProgressiveRepeatsStalledTransfer(t *testing.T) {
 			}
 			if res.used > tt.limit {
 				t.Errorf("used %d bytes, over the limit of %d", res.used, tt.limit)
+			}
+		})
+	}
+}
+
+func TestProgressiveFailures(t *testing.T) {
+	failed := errors.New("connection reset")
+	healthy := []step{{mbps: 50}, {mbps: 200}, {mbps: 400}}
+	tests := map[string]struct {
+		steps         []step
+		reconnectErr  error
+		wantErr       error
+		wantTransfers int
+	}{
+		"fails twice":                     {steps: []step{{err: failed}, {err: failed}}, wantErr: failed, wantTransfers: 5},
+		"server refuses: not asked again": {steps: []step{{err: ErrServer}}, wantErr: ErrServer, wantTransfers: 4},
+		"hangs, then no connection at all: an outage, not a speed": {
+			steps: []step{{mbps: 1, cutAt: domain.MB}}, reconnectErr: failed, wantErr: failed, wantTransfers: 4},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			script := &ladderScript{steps: slices.Concat(healthy, tt.steps)}
+			reconnect := func(context.Context) error { return tt.reconnectErr }
+			res, err := progressive(t.Context(), 100*domain.MB, time.Second, script.run, reconnect)
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("error = %v, want %v", err, tt.wantErr)
+			}
+			if len(script.sizes) != tt.wantTransfers {
+				t.Errorf("transfers = %v, want %d", script.sizes, tt.wantTransfers)
+			}
+			if res.used < 5_100_000 {
+				t.Errorf("used = %d: bytes are charged even when the test fails", res.used)
 			}
 		})
 	}
@@ -322,6 +415,78 @@ func TestSpeedRunRepeatsStallOverNewConnection(t *testing.T) {
 	// Three idle-latency samples, the test's connection and the new one.
 	if got := fake.connections.Load(); got != samples+2 {
 		t.Errorf("connections = %d, want %d", got, samples+2)
+	}
+}
+
+// TestSpeedRunSurvivesHang covers a transfer that stops in silence, end to end.
+func TestSpeedRunSurvivesHang(t *testing.T) {
+	const timeout = 500 * time.Millisecond
+	limits := domain.TransferLimits{DownloadBytes: 10 * domain.MB, UploadBytes: 6 * domain.MB}
+
+	t.Run("in one direction and only once", func(t *testing.T) {
+		fake := &fakeSpeedServer{hangBytes: 4 * domain.MB}
+		fake.hangs.Store(1)
+		s := Speed{BaseURL: startFakeServer(t, fake), timeout: timeout}
+		res, err := s.Run(t.Context(), limits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !res.DownloadRepeated || res.UploadRepeated || res.DownloadMbps < 100 {
+			t.Errorf("result = %+v, want a fast download after one repeat", res)
+		}
+		if want := int64(7_100_000); res.BytesDown != want {
+			t.Errorf("BytesDown = %d, want %d: the half that arrived is charged", res.BytesDown, want)
+		}
+	})
+
+	t.Run("every time", func(t *testing.T) {
+		fake := &fakeSpeedServer{hangBytes: domain.MB}
+		fake.hangs.Store(2) // the download and its repeat; the upload works
+		s := Speed{BaseURL: startFakeServer(t, fake), timeout: timeout}
+		res, err := s.Run(t.Context(), limits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.DownloadMbps <= 0 || res.DownloadMbps > 10 {
+			t.Errorf("DownloadMbps = %v, want the little that arrived in %v", res.DownloadMbps, timeout)
+		}
+	})
+
+	t.Run("upload", func(t *testing.T) {
+		fake := &fakeSpeedServer{hangBytes: 4 * domain.MB}
+		fake.hangs.Store(1)
+		s := Speed{BaseURL: startFakeServer(t, fake), timeout: timeout}
+		only := domain.TransferLimits{DownloadBytes: 2 * domain.MB, UploadBytes: 10 * domain.MB}
+		res, err := s.Run(t.Context(), only)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !res.UploadRepeated || res.UploadMbps < 100 || res.BytesUp > only.UploadBytes {
+			t.Errorf("result = %+v, want a fast upload after one repeat, within the limit", res)
+		}
+	})
+}
+
+// The real server speaks HTTP/2, which reports a timeout by another path.
+func TestDownloadIsCutOverHTTP2(t *testing.T) {
+	fake := &fakeSpeedServer{hangBytes: 4 * domain.MB}
+	fake.hangs.Store(1)
+	server := httptest.NewUnstartedServer(fake.handler())
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	base, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r := runner{base: base, client: server.Client(), timeout: 500 * time.Millisecond}
+	got, err := r.download(t.Context(), 4*domain.MB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.cut || got.bytes != 2*domain.MB || got.duration < r.timeout/2 {
+		t.Errorf("transfer = %+v, want it cut with the half that arrived", got)
 	}
 }
 
@@ -408,7 +573,7 @@ func TestThroughputMbps(t *testing.T) {
 
 func TestRandomReaderYieldsExactlyNBytes(t *testing.T) {
 	var buf bytes.Buffer
-	n, err := io.Copy(&buf, &randomReader{rng: newPayloadSource(), remaining: 100_003})
+	n, err := io.Copy(&buf, newRandomReader(100_003))
 	if err != nil || n != 100_003 {
 		t.Fatalf("copied %d bytes, err %v; want 100003", n, err)
 	}

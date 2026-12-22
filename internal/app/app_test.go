@@ -3,12 +3,15 @@ package app
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/Reinaldo-Porfirio/avanet/internal/config"
+	"github.com/Reinaldo-Porfirio/avanet/internal/storage"
 )
 
 type result struct {
@@ -113,5 +116,92 @@ func TestRunReportsInvalidConfig(t *testing.T) {
 	r := runMain(context.Background(), []string{"run"}, map[string]string{config.EnvDataDir: "relative"})
 	if r.code != ExitFailure {
 		t.Errorf("code %d, want %d (stderr %q)", r.code, ExitFailure, r.stderr)
+	}
+}
+
+// A power cut or a dying disk can leave the history unreadable. The monitor
+// must still start, and the damaged file must survive.
+func TestRunReplacesDamagedDatabase(t *testing.T) {
+	garbage := bytes.Repeat([]byte("not a database "), 1000)
+	truncated := damagedDatabase(t)
+	for name, content := range map[string][]byte{"garbage": garbage, "damaged pages": truncated} {
+		t.Run(name, func(t *testing.T) {
+			dataDir := filepath.Join(t.TempDir(), "AvaNet")
+			if err := os.MkdirAll(dataDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			database := filepath.Join(dataDir, "avanet.db")
+			if err := os.WriteFile(database, content, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var stderr bytes.Buffer
+			code := Main(ctx, nil, Env{
+				Stdout: &cancelOnWrite{cancel: cancel}, Stderr: &stderr,
+				Getenv: func(key string) string { return map[string]string{config.EnvDataDir: dataDir}[key] },
+			})
+			if code != ExitOK {
+				t.Fatalf("code %d, stderr %q", code, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "danificado") {
+				t.Errorf("the user was not told: stderr %q", stderr.String())
+			}
+			kept, err := filepath.Glob(database + ".danificado-*")
+			if err != nil || len(kept) == 0 {
+				t.Fatalf("damaged file not kept: %v, %v", kept, err)
+			}
+			got, err := os.ReadFile(kept[0])
+			if err != nil || !bytes.Equal(got, content) {
+				t.Errorf("the kept file differs from the damaged one (error: %v)", err)
+			}
+		})
+	}
+}
+
+// damagedDatabase is a real database with its middle overwritten.
+func damagedDatabase(t *testing.T) []byte {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "x.db")
+	db, err := storage.Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := len(content) / 4; i < len(content)*3/4; i++ {
+		content[i] = 0xAA
+	}
+	return content
+}
+
+// Going back to an older AvaNet must not touch the newer history.
+func TestRunRefusesNewerDatabase(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "AvaNet")
+	vars := map[string]string{config.EnvDataDir: dataDir}
+	if r := runMain(t.Context(), []string{"status"}, vars); r.code != ExitOK { // creates it
+		t.Fatalf("status: %+v", r)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(dataDir, "avanet.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, execErr := db.ExecContext(t.Context(), "INSERT INTO schema_migrations VALUES (9999, 'future', 'x', 0)")
+	if err := errors.Join(execErr, db.Close()); err != nil {
+		t.Fatal(err)
+	}
+
+	r := runMain(t.Context(), nil, vars)
+	if r.code != ExitFailure || !strings.Contains(r.stderr, "versão mais nova") {
+		t.Errorf("run = %+v, want a refusal the user understands", r)
+	}
+	if aside, err := filepath.Glob(filepath.Join(dataDir, "*danificado*")); err != nil || len(aside) != 0 {
+		t.Errorf("a healthy newer database was set aside: %v, %v", aside, err)
 	}
 }

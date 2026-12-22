@@ -13,6 +13,12 @@ import (
 // even after cancellation: bytes already transferred must always be counted.
 const accountingTimeout = 5 * time.Second
 
+// speedTestTimeout bounds a whole test. Even with a stalled transfer repeated
+// in each direction, a working connection needs less. It must stay below
+// gapFactor times the shortest interval between rounds, or a slow test would
+// be taken for the computer having slept.
+const speedTestTimeout = 2 * time.Minute
+
 // UsageStore persists the daily data usage.
 type UsageStore interface {
 	DataUsage(ctx context.Context, day domain.Day, class domain.DataClass) (int64, error)
@@ -68,7 +74,9 @@ func (s SpeedRunner) Measure(ctx context.Context, network domain.Network, onStar
 	if onStart != nil {
 		onStart(limits)
 	}
-	result, runErr := s.Run(ctx, limits)
+	runCtx, cancelRun := context.WithTimeout(ctx, speedTestTimeout)
+	result, runErr := s.Run(runCtx, limits)
+	cancelRun()
 
 	if result.BytesUsed() > 0 {
 		chargeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), accountingTimeout)

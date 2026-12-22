@@ -20,8 +20,9 @@ type rotatingFile struct {
 	path       string
 	maxBytes   int64
 	maxBackups int
-	file       *os.File
+	file       *os.File // nil if it could not be reopened after a rotation
 	size       int64
+	closed     bool
 }
 
 func openRotatingFile(path string, maxBytes int64, maxBackups int) (*rotatingFile, error) {
@@ -33,23 +34,33 @@ func openRotatingFile(path string, maxBytes int64, maxBackups int) (*rotatingFil
 }
 
 // Write appends p, rotating first when needed. A single write larger than
-// maxBytes is still written whole: a log line is never split.
+// maxBytes is still written whole: a log line is never split. When rotation
+// fails (someone is reading an old log), the line still goes to the current
+// file, which grows past maxBytes until a rotation succeeds.
 func (r *rotatingFile) Write(p []byte) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if r.file == nil {
+	if r.closed {
 		return 0, fs.ErrClosed
 	}
-	if r.size > 0 && r.size+int64(len(p)) > r.maxBytes {
-		if err := r.rotate(); err != nil {
-			return 0, fmt.Errorf("rotate log file: %w", err)
-		}
+	var rotateErr error
+	switch {
+	case r.file == nil:
+		rotateErr = r.open()
+	case r.size > 0 && r.size+int64(len(p)) > r.maxBytes:
+		rotateErr = r.rotate()
+	}
+	if rotateErr != nil {
+		rotateErr = fmt.Errorf("rotate log file: %w", rotateErr)
+	}
+	if r.file == nil {
+		return 0, rotateErr
 	}
 
 	n, err := r.file.Write(p)
 	r.size += int64(n)
-	return n, err
+	return n, errors.Join(rotateErr, err)
 }
 
 // Close flushes and closes the current file. Further writes fail.
@@ -57,6 +68,7 @@ func (r *rotatingFile) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	r.closed = true
 	if r.file == nil {
 		return nil
 	}

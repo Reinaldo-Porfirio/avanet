@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Reinaldo-Porfirio/avanet/internal/agent"
 	"github.com/Reinaldo-Porfirio/avanet/internal/buildinfo"
@@ -65,7 +66,7 @@ func runAgent(ctx context.Context, args []string, env Env) (err error) {
 		}
 	}()
 
-	db, err := storage.Open(ctx, cfg.DatabasePath())
+	db, replaced, err := openDatabase(ctx, cfg.DatabasePath(), logger)
 	if err != nil {
 		if ctx.Err() == nil { // an interruption (Ctrl+C) is not a failure
 			logger.Error("open database failed", "error", err)
@@ -86,8 +87,12 @@ func runAgent(ctx context.Context, args []string, env Env) (err error) {
 		logger.Warn("invalid stored settings replaced by defaults", "keys", invalid)
 	}
 	profile, _ := domain.ProfileByID(prefs.Profile) // Preferences only returns known profiles
-	if err := setupNotifications(ctx); err != nil && ctx.Err() == nil {
-		logger.Warn("notifications will not be displayed", "error", err)
+	notifyErr := setupNotifications(ctx)
+	if notifyErr != nil && ctx.Err() == nil {
+		logger.Warn("notifications will not be displayed", "error", notifyErr)
+	}
+	if replaced {
+		announceNewDatabase(env.Stderr, logger, notifyErr == nil)
 	}
 
 	reports := &report.Service{
@@ -121,6 +126,35 @@ func runAgent(ctx context.Context, args []string, env Env) (err error) {
 	return runWithTray(ctx, ag, logger, panelOpener(panel, logger))
 }
 
+// openDatabase opens the history. A damaged one is set aside and replaced, and
+// replaced is true: a monitor that refuses to start would lose every day from
+// now on, while the damaged file stays available for recovery.
+func openDatabase(ctx context.Context, path string, logger *slog.Logger) (db *storage.DB, replaced bool, err error) {
+	db, err = storage.Open(ctx, path)
+	if !errors.Is(err, storage.ErrCorrupt) {
+		return db, false, err
+	}
+	aside, asideErr := storage.SetAside(path, time.Now())
+	if asideErr != nil {
+		return nil, false, errors.Join(err, asideErr)
+	}
+	logger.Error("damaged database replaced by a new one", "error", err, "kept_as", aside)
+	db, err = storage.Open(ctx, path)
+	return db, true, err
+}
+
+func announceNewDatabase(w io.Writer, logger *slog.Logger, canNotify bool) {
+	const title = "O histórico do AvaNet estava danificado"
+	const body = "O AvaNet começou um novo e guardou o arquivo antigo na pasta de dados. Confira seus ajustes no painel."
+	fmt.Fprintf(w, "aviso: %s. %s\n", title, body)
+	if !canNotify {
+		return
+	}
+	if err := (notify.Toast{}).Notify(title, body); err != nil {
+		logger.Warn("damaged database could not be announced", "error", err)
+	}
+}
+
 // runWithTray runs the agent in the background while the tray owns this
 // goroutine; whichever stops first (agent error, "Sair", Ctrl+C) stops both.
 func runWithTray(ctx context.Context, ag *agent.Agent, logger *slog.Logger, openPanel func()) error {
@@ -142,12 +176,13 @@ func runWithTray(ctx context.Context, ag *agent.Agent, logger *slog.Logger, open
 	return agentErr
 }
 
-func realSources(logger *slog.Logger, db *storage.DB, budget domain.DataBudget) agent.Sources {
+func realSources(logger *slog.Logger, db *storage.DB, budget domain.DataBudget) *agent.Sources {
 	reader := netinfo.Reader{Logger: logger}
-	return agent.Sources{
+	return &agent.Sources{
 		Network: reader.Current,
 		WiFi:    wifi.Current,
 		Latency: probe.Latency{Echoer: probe.ICMPEchoer{}, Options: probe.DefaultEchoOptions}.Run,
+		Web:     probe.Latency{Echoer: probe.HTTPSEchoer{}, Options: probe.DefaultHTTPSOptions}.Run,
 		Speed:   newSpeedRunner(reader, db, budget),
 	}
 }

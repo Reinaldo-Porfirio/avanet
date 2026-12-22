@@ -125,9 +125,10 @@ func (db *DB) StartOutage(ctx context.Context, network NetworkID, start time.Tim
 	return id, nil
 }
 
-// EndOutage closes an outage.
+// EndOutage closes an outage. If the clock was moved back in the meantime, it
+// ends where it started rather than before.
 func (db *DB) EndOutage(ctx context.Context, id int64, end time.Time) error {
-	res, err := db.sql.ExecContext(ctx, "UPDATE outages SET ended_ms = ? WHERE id = ? AND ended_ms IS NULL", end.UnixMilli(), id)
+	res, err := db.sql.ExecContext(ctx, "UPDATE outages SET ended_ms = MAX(started_ms, ?) WHERE id = ? AND ended_ms IS NULL", end.UnixMilli(), id)
 	if err != nil {
 		return fmt.Errorf("end outage: %w", err)
 	}
@@ -166,30 +167,27 @@ func (db *DB) Beat(ctx context.Context, session int64, at time.Time) error {
 	return expectOneRow(res, "session heartbeat")
 }
 
-// LastBeat returns the end of the most recent session, if any.
+// LastBeat returns the end of the session started last, if any. That is not
+// always the one with the latest date: the clock may have been corrected.
 func (db *DB) LastBeat(ctx context.Context) (time.Time, bool, error) {
-	var ms sql.NullInt64
-	if err := db.sql.QueryRowContext(ctx, "SELECT MAX(last_ms) FROM agent_sessions").Scan(&ms); err != nil {
+	var ms int64
+	err := db.sql.QueryRowContext(ctx, "SELECT last_ms FROM agent_sessions ORDER BY id DESC LIMIT 1").Scan(&ms)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return time.Time{}, false, nil
+	case err != nil:
 		return time.Time{}, false, fmt.Errorf("last heartbeat: %w", err)
 	}
-	if !ms.Valid {
-		return time.Time{}, false, nil
-	}
-	return time.UnixMilli(ms.Int64), true, nil
+	return time.UnixMilli(ms), true, nil
 }
 
 // Coverage returns how long the agent ran within [from, to).
 func (db *DB) Coverage(ctx context.Context, from, to time.Time) (time.Duration, error) {
-	const query = `
-		SELECT COALESCE(SUM(MIN(last_ms, :to) - MAX(started_ms, :from)), 0)
-		FROM agent_sessions
-		WHERE last_ms > :from AND started_ms < :to`
-	var ms int64
-	if err := db.sql.QueryRowContext(ctx, query,
-		sql.Named("from", from.UnixMilli()), sql.Named("to", to.UnixMilli())).Scan(&ms); err != nil {
+	sessions, err := db.loadSessions(ctx, from, to)
+	if err != nil {
 		return 0, fmt.Errorf("coverage: %w", err)
 	}
-	return time.Duration(ms) * time.Millisecond, nil
+	return domain.CoveredTime(sessions, from, to), nil
 }
 
 func nullableID(id NetworkID) any {

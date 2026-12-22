@@ -158,7 +158,8 @@ func TestHasMeasurementsAndPrune(t *testing.T) {
 	if err := db.SaveWiFi(ctx, t0, 0, domain.WiFi{SignalPercent: 50}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SaveSpeedTest(ctx, 0, TriggerManual, &domain.SpeedResult{Start: t0}); err != nil {
+	testedAt := t0.Add(-48 * time.Hour)
+	if err := db.SaveSpeedTest(ctx, 0, TriggerManual, &domain.SpeedResult{Start: testedAt}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -171,6 +172,7 @@ func TestHasMeasurementsAndPrune(t *testing.T) {
 	}
 	check(t0, t0.Add(time.Hour), true)
 	check(t0.Add(time.Minute), t0.Add(time.Hour), false)
+	check(testedAt, testedAt.Add(time.Hour), true) // a speed test is enough
 
 	if err := db.PruneRawData(ctx, t0); err != nil { // cutoff is exclusive
 		t.Fatal(err)

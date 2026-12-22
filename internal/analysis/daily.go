@@ -166,7 +166,7 @@ func Build(in *Input) (*Daily, error) {
 		Connection:    connectionKind(in.Data),
 		DataUsedBytes: in.Data.DataUsed,
 		Coverage: Coverage{
-			MonitoredMs: millis(covered(in.Data.Sessions, in.Start, windowEnd)),
+			MonitoredMs: millis(domain.CoveredTime(in.Data.Sessions, in.Start, windowEnd)),
 			WindowMs:    millis(windowEnd.Sub(in.Start)),
 			Rounds:      len(rounds),
 			SpeedTests:  len(in.Data.Speed),
@@ -219,24 +219,6 @@ func connectionKind(data *domain.DayData) string {
 		return ""
 	}
 	return data.Network.Kind.String()
-}
-
-// covered sums the part of each session inside [from, to).
-func covered(sessions []domain.TimeSpan, from, to time.Time) time.Duration {
-	var total time.Duration
-	for _, s := range sessions {
-		start, end := s.Start, s.End
-		if start.Before(from) {
-			start = from
-		}
-		if end.After(to) {
-			end = to
-		}
-		if end.After(start) {
-			total += end.Sub(start)
-		}
-	}
-	return total
 }
 
 func millis(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }

@@ -102,9 +102,10 @@ func percent(part, whole int) float64 {
 
 // measured is the bucket as the profile limits see it. A stretch in which
 // nothing answered still counts as measured: its 100% loss is the finding.
+// Without a network nothing is even sent; the downtime tells that story.
 func (b *bucket) measured() domain.Measured {
 	m := domain.Measured{
-		HasLatency:  b.rounds > 0,
+		HasLatency:  b.sent > 0,
 		Latency:     fromMillis(median(b.latency)),
 		Jitter:      fromMillis(median(b.jitter)),
 		LossPercent: b.lossPercent(),
@@ -182,7 +183,11 @@ func applyOutages(buckets *[hoursInDay]bucket, outages []domain.Outage, start, w
 		// Walk the outage hour by hour, splitting it at each hour boundary.
 		for cursor := from; cursor.Before(to); {
 			local := cursor.In(loc)
-			next := time.Date(local.Year(), local.Month(), local.Day(), local.Hour()+1, 0, 0, 0, loc)
+			// Elapsed time, not the next hour on the calendar: where daylight
+			// saving time starts, that hour may not exist.
+			intoHour := time.Duration(local.Minute())*time.Minute + time.Duration(local.Second())*time.Second +
+				time.Duration(local.Nanosecond())
+			next := cursor.Add(time.Hour - intoHour)
 			if next.After(to) {
 				next = to
 			}

@@ -27,6 +27,10 @@ const (
 	// retentionDays is how long raw samples are kept. Older days live on in
 	// their stored reports.
 	retentionDays = 90
+	// minRecentDays is how many days of the retention period must have
+	// measurements before older ones are deleted. A computer whose clock is
+	// years ahead would otherwise see its whole history as expired.
+	minRecentDays = 7
 	// retryAfter spaces out new attempts when building or notifying fails.
 	retryAfter = time.Hour
 	// maxListedReports is about two years of daily reports.
@@ -78,14 +82,17 @@ type Service struct {
 // the first round after turning it on finds the report still missing.
 func (s *Service) Tick(ctx context.Context, now time.Time) error {
 	today := domain.DayOf(now)
-	if now.Hour() < readyHour || s.doneDay == today || now.Before(s.retryAt) {
+	// A retry more than retryAfter away was set before the clock was corrected.
+	waiting := now.Before(s.retryAt) && s.retryAt.Sub(now) <= retryAfter
+	if now.Hour() < readyHour || s.doneDay == today || waiting {
 		return nil
 	}
-	if err := s.catchUp(ctx, now); err != nil {
-		s.retryAt = now.Add(retryAfter)
-		return err
-	}
-	if err := s.Store.PruneRawData(ctx, domain.StartOfLocalDay(now).AddDate(0, 0, -retentionDays)); err != nil {
+	// Independent jobs: notifications that never work must not keep old data
+	// from being removed.
+	err := errors.Join(
+		s.catchUp(ctx, now),
+		s.prune(ctx, now))
+	if err != nil {
 		s.retryAt = now.Add(retryAfter)
 		return err
 	}
@@ -93,13 +100,30 @@ func (s *Service) Tick(ctx context.Context, now time.Time) error {
 	return nil
 }
 
+// prune deletes raw samples past the retention period.
+func (s *Service) prune(ctx context.Context, now time.Time) error {
+	recent := 0
+	for offset := 0; offset < retentionDays && recent < minRecentDays; offset++ {
+		has, err := s.Store.HasMeasurements(ctx, domain.LocalDayStart(now, -offset), domain.LocalDayStart(now, -offset+1))
+		if err != nil {
+			return err
+		}
+		if has {
+			recent++
+		}
+	}
+	if recent < minRecentDays {
+		return nil
+	}
+	return s.Store.PruneRawData(ctx, domain.LocalDayStart(now, -retentionDays))
+}
+
 // catchUp builds the reports missing from the last days and announces only
 // the most recent, so a computer off for a week does not get seven toasts.
 func (s *Service) catchUp(ctx context.Context, now time.Time) error {
-	midnight := domain.StartOfLocalDay(now)
 	var pending []*analysis.Daily
 	for offset := lookbackDays; offset >= 1; offset-- {
-		from, to := midnight.AddDate(0, 0, -offset), midnight.AddDate(0, 0, -offset+1)
+		from, to := domain.LocalDayStart(now, -offset), domain.LocalDayStart(now, -offset+1)
 		report, err := s.pendingReport(ctx, from, to, now)
 		if err != nil {
 			return err
@@ -155,11 +179,11 @@ func (s *Service) pendingReport(ctx context.Context, from, to, now time.Time) (*
 // raw data, which is why changing the profile updates old reports. A day
 // still in progress is built but never stored.
 func (s *Service) Load(ctx context.Context, day domain.Day, now time.Time) (*analysis.Daily, error) {
-	parsed, err := time.ParseInLocation(time.DateOnly, string(day), now.Location())
+	from, err := day.Start(now.Location())
 	if err != nil {
-		return nil, fmt.Errorf("%w: day %q", domain.ErrInvalidSample, day)
+		return nil, err
 	}
-	from, to := domain.StartOfLocalDay(parsed), domain.EndOfLocalDay(parsed)
+	to := domain.EndOfLocalDay(from)
 	if !now.Before(to) {
 		return s.loadFinished(ctx, day, from, to, now)
 	}
@@ -182,14 +206,13 @@ func (s *Service) Days(ctx context.Context, now time.Time) ([]DayEntry, error) {
 		entries = append(entries, DayEntry{Day: r.Day, Grade: r.Grade, Headline: r.Headline})
 	}
 
-	midnight := domain.StartOfLocalDay(now)
 	for offset := range recentListedDays {
-		from := midnight.AddDate(0, 0, -offset)
+		from := domain.LocalDayStart(now, -offset)
 		day := domain.DayOf(from)
 		if known[day] {
 			continue
 		}
-		has, err := s.Store.HasMeasurements(ctx, from, from.AddDate(0, 0, 1))
+		has, err := s.Store.HasMeasurements(ctx, from, domain.EndOfLocalDay(from))
 		if err != nil {
 			return nil, err
 		}
@@ -206,19 +229,23 @@ func (s *Service) Days(ctx context.Context, now time.Time) ([]DayEntry, error) {
 // the patterns of the last week and, when a plan speed is given, how the last
 // 30 days compare with it.
 func (s *Service) Insights(ctx context.Context, until domain.Day, now time.Time, planDownload, planUpload float64) (*analysis.Insights, error) {
-	last, err := time.ParseInLocation(time.DateOnly, string(until), now.Location())
+	last, err := until.Start(now.Location())
 	if err != nil {
-		return nil, fmt.Errorf("%w: day %q", domain.ErrInvalidSample, until)
+		return nil, err
 	}
-	if yesterday := domain.StartOfLocalDay(now).AddDate(0, 0, -1); last.After(yesterday) {
+	if yesterday := domain.LocalDayStart(now, -1); last.After(yesterday) {
 		last = yesterday
 	}
 
 	var month, week []*analysis.Daily
 	for offset := range analysis.PlanWindowDays {
-		day := domain.DayOf(last.AddDate(0, 0, -offset))
+		day := domain.DayOf(domain.LocalDayStart(last, -offset))
 		daily, err := s.Load(ctx, day, now)
 		if errors.Is(err, analysis.ErrNoData) {
+			continue
+		}
+		if errors.Is(err, errDamaged) {
+			s.Logger.Warn("damaged report left out of the insights", "error", err)
 			continue
 		}
 		if err != nil {
@@ -246,19 +273,26 @@ func (s *Service) loadFinished(ctx context.Context, day domain.Day, from, to, no
 		if err != nil {
 			return nil, err
 		}
-		rawGone := from.Before(domain.StartOfLocalDay(now).AddDate(0, 0, -retentionDays))
+		rawGone := from.Before(domain.LocalDayStart(now, -retentionDays))
 		current := stored.Version == analysis.Version && stored.Profile == profile.ID
 		if current || rawGone {
-			return decode(&stored)
+			report, err := decode(&stored)
+			if err == nil || rawGone {
+				return report, err
+			}
+			s.Logger.Warn("rebuilding a damaged report", "error", err)
 		}
 	}
 	return s.buildAndSave(ctx, day, from, to, now)
 }
 
+// errDamaged means a stored report cannot be read back.
+var errDamaged = errors.New("damaged report")
+
 func decode(stored *storage.StoredReport) (*analysis.Daily, error) {
 	var d analysis.Daily
 	if err := json.Unmarshal([]byte(stored.JSON), &d); err != nil {
-		return nil, fmt.Errorf("decode report of %s: %w", stored.Day, err)
+		return nil, fmt.Errorf("%w of %s: %w", errDamaged, stored.Day, err)
 	}
 	return &d, nil
 }
@@ -297,8 +331,8 @@ func (s *Service) build(ctx context.Context, day domain.Day, from, to, now time.
 // NotificationText writes the notification that announces a report.
 func NotificationText(r *analysis.Daily, now time.Time) (title, body string) {
 	when := "de ontem"
-	if day := domain.DayOf(domain.StartOfLocalDay(now).AddDate(0, 0, -1)); string(day) != r.Day {
-		if parsed, err := time.ParseInLocation(time.DateOnly, r.Day, now.Location()); err == nil {
+	if day := domain.DayOf(domain.LocalDayStart(now, -1)); string(day) != r.Day {
+		if parsed, err := domain.Day(r.Day).Start(now.Location()); err == nil {
 			when = "de " + ptbr.DateShort(parsed)
 		}
 	}

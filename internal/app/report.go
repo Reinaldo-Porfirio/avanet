@@ -66,7 +66,7 @@ func runReport(ctx context.Context, args []string, env Env) error {
 func parseDayArg(arg string, now time.Time) (domain.Day, error) {
 	switch strings.ToLower(arg) {
 	case "", "ontem":
-		return domain.DayOf(now.AddDate(0, 0, -1)), nil
+		return domain.DayOf(domain.LocalDayStart(now, -1)), nil
 	case "hoje":
 		return domain.DayOf(now), nil
 	}
@@ -88,7 +88,7 @@ func renderReport(w io.Writer, d *analysis.Daily) {
 
 func renderReportHeader(w io.Writer, d *analysis.Daily) {
 	title := "Boletim de " + d.Day
-	if parsed, err := time.ParseInLocation(time.DateOnly, d.Day, time.Local); err == nil {
+	if parsed, err := domain.Day(d.Day).Start(time.Local); err == nil {
 		title = "Boletim de " + ptbr.DateLong(parsed)
 	}
 	if d.InProgress {

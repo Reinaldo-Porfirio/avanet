@@ -70,11 +70,14 @@ type ReportSummary struct {
 	Headline string
 }
 
-// ReportSummaries returns the most recent stored reports, newest first.
+// ReportSummaries returns the most recent stored reports, newest first. A
+// damaged report comes with no grade or headline instead of failing the list.
 func (db *DB) ReportSummaries(ctx context.Context, limit int) (summaries []ReportSummary, err error) {
 	const query = `
-		SELECT day, COALESCE(json_extract(summary_json, '$.grade'), ''), COALESCE(json_extract(summary_json, '$.headline'), '')
-		FROM daily_reports ORDER BY day DESC LIMIT ?`
+		SELECT day, COALESCE(json_extract(summary, '$.grade'), ''), COALESCE(json_extract(summary, '$.headline'), '')
+		FROM (SELECT day, CASE WHEN json_valid(summary_json) THEN summary_json ELSE '{}' END AS summary
+		      FROM daily_reports ORDER BY day DESC LIMIT ?)
+		ORDER BY day DESC`
 	rows, err := db.sql.QueryContext(ctx, query, limit)
 	if err != nil {
 		return nil, fmt.Errorf("list reports: %w", err)
@@ -110,12 +113,14 @@ func (db *DB) MarkReportNotified(ctx context.Context, day domain.Day, at time.Ti
 	return expectOneRow(res, "mark report notified")
 }
 
-// HasMeasurements reports whether any latency round was recorded in [from, to).
+// HasMeasurements reports whether [from, to) has anything a report can show:
+// a latency round or a speed test (`avanet speedtest` runs without the agent).
 func (db *DB) HasMeasurements(ctx context.Context, from, to time.Time) (bool, error) {
 	var exists bool
 	err := db.sql.QueryRowContext(ctx,
-		"SELECT EXISTS(SELECT 1 FROM latency_samples WHERE at_ms >= ? AND at_ms < ?)",
-		from.UnixMilli(), to.UnixMilli()).Scan(&exists)
+		`SELECT EXISTS(SELECT 1 FROM latency_samples WHERE at_ms >= :from AND at_ms < :to)
+		     OR EXISTS(SELECT 1 FROM speed_tests WHERE at_ms >= :from AND at_ms < :to)`,
+		sql.Named("from", from.UnixMilli()), sql.Named("to", to.UnixMilli())).Scan(&exists)
 	if err != nil {
 		return false, fmt.Errorf("check measurements: %w", err)
 	}
