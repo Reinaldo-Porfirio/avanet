@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Reinaldo-Porfirio/avanet/internal/domain"
@@ -33,6 +34,11 @@ const (
 	// minReferenceBytes: a smaller transfer may sit whole in the socket
 	// buffers, so its rate says nothing about the link.
 	minReferenceBytes = 1 * domain.MB
+	// transferTimeout ends a transfer that hangs or crawls. The previous step
+	// of the ladder, at most ten times smaller, took less than a second, so a
+	// healthy transfer needs up to 10 s; at twice that, the speed fell below
+	// half, the same collapse stallShare describes.
+	transferTimeout = 20 * time.Second
 )
 
 // ErrServer means the speed test server answered something unexpected.
@@ -46,9 +52,10 @@ var ErrServer = errors.New("speed test server error")
 type Speed struct {
 	BaseURL   string        // empty means CloudflareURL; plain http only for loopback (tests)
 	UserAgent string        // empty means "AvaNet"
-	Client    *http.Client  // nil means a client tuned for speed tests
 	Target    time.Duration // stop growing once a transfer lasts this long; zero means 1s
 	Now       func() time.Time
+
+	timeout time.Duration // zero means transferTimeout; tests shorten it
 }
 
 // Run performs a full test within limits. On failure the returned result
@@ -64,13 +71,13 @@ func (s Speed) Run(ctx context.Context, limits domain.TransferLimits) (domain.Sp
 
 	r := runner{
 		base:      base,
-		client:    s.Client,
+		client:    newSpeedClient(),
 		userAgent: s.UserAgent,
 		target:    s.Target,
-		rng:       newPayloadSource(),
+		timeout:   s.timeout,
 	}
-	if r.client == nil {
-		r.client = newSpeedClient()
+	if r.timeout <= 0 {
+		r.timeout = transferTimeout
 	}
 	if r.userAgent == "" {
 		r.userAgent = "AvaNet"
@@ -145,7 +152,7 @@ func isLoopback(host string) bool {
 // compression (it would distort the measurement) and keeps one warm connection.
 func newSpeedClient() *http.Client {
 	return &http.Client{
-		Timeout: 60 * time.Second,
+		Timeout: 30 * time.Second, // for connecting; transfers have their own
 		Transport: &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
 			TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
@@ -166,13 +173,14 @@ type runner struct {
 	client    *http.Client
 	userAgent string
 	target    time.Duration
-	rng       *rand.ChaCha8
+	timeout   time.Duration // of each transfer
 }
 
 type transfer struct {
 	bytes    int64
 	duration time.Duration
 	mbps     float64
+	cut      bool // it timed out: mbps is the average of what did arrive
 }
 
 type ladderResult struct {
@@ -185,10 +193,10 @@ type ladderResult struct {
 // progressive walks the transfer ladder while the next step fits in limit,
 // stopping at the first transfer that lasts at least the target duration.
 //
-// That last transfer is the result, so a passing stall in it would be taken
-// for the speed of the link. When it stalls, it is repeated once over a new
-// connection, if limit allows, and the faster of the two counts: a stall only
-// ever slows a transfer, while a slow link is slow both times.
+// That last transfer is the result, so a passing problem in it would be taken
+// for the speed of the link. When it stalls or fails, it is repeated once over
+// a new connection, if limit allows, and the faster of the two counts: a stall
+// only ever slows a transfer, while a slow link is slow both times.
 func progressive(
 	ctx context.Context, limit int64, target time.Duration,
 	run func(context.Context, int64) (transfer, error), reconnect func(context.Context) error,
@@ -202,25 +210,28 @@ func progressive(
 		}
 		t, err := run(ctx, size)
 		res.used += t.bytes
-		if err != nil {
-			return res, err
+		if ctx.Err() != nil {
+			return res, ctx.Err()
 		}
-		stalled := t.duration >= target && t.mbps < stallShare*fastest
-		if stalled && !res.repeated && res.used+size <= limit {
+		if errors.Is(err, ErrServer) {
+			return res, err // it answered, with a refusal: asking again is no use
+		}
+		stalled := err != nil || t.cut || (t.duration >= target && t.mbps < stallShare*fastest)
+		if again := repeatSize(size, limit-res.used); stalled && !res.repeated && again > 0 {
 			res.repeated = true
-			again, err := repeat(ctx, size, run, reconnect)
-			res.used += again.bytes
+			second, secondErr := repeat(ctx, again, run, reconnect)
+			res.used += second.bytes
 			if ctx.Err() != nil {
 				return res, ctx.Err()
 			}
-			// If the repeat failed, the first measurement stands: dropping it
-			// would hide a link that is really in trouble.
-			if err == nil && again.mbps > t.mbps {
-				t = again
-			}
+			best := fasterOf(attempt{t, err}, attempt{second, secondErr})
+			t, err = best.transfer, best.err
+		}
+		if err != nil {
+			return res, err
 		}
 		res.mbps = t.mbps
-		if t.duration >= target {
+		if t.cut || t.duration >= target {
 			return res, nil
 		}
 		if size >= minReferenceBytes {
@@ -229,6 +240,46 @@ func progressive(
 	}
 	res.capped = true // even the largest transfer was quicker than the target
 	return res, nil
+}
+
+// repeatSize is the largest step, up to size, that still fits in room bytes: a
+// repeat smaller than the original is still a second look at the link. It is 0
+// when only steps too small to be trusted would fit.
+func repeatSize(size, room int64) int64 {
+	var best int64
+	for _, step := range transferLadder {
+		if step <= min(size, room) {
+			best = step
+		}
+	}
+	if best < min(size, minReferenceBytes) {
+		return 0
+	}
+	return best
+}
+
+// attempt is a transfer and how it ended.
+type attempt struct {
+	transfer
+	err error
+}
+
+// fasterOf chooses between a transfer that went wrong and its repeat.
+func fasterOf(first, second attempt) attempt {
+	switch {
+	case second.err != nil && first.cut:
+		// It hung and then not even the repeat worked: the internet went away,
+		// which is an outage and not a speed.
+		return second
+	case second.err != nil:
+		// A failed repeat does not erase a complete measurement: dropping it
+		// would hide a link that is really in trouble.
+		return first
+	case first.err != nil || second.mbps > first.mbps:
+		return second
+	default:
+		return first
+	}
 }
 
 // repeat runs a transfer again over a new connection. On the old one, TCP
@@ -299,9 +350,12 @@ func (r *runner) warmUp(ctx context.Context) (string, error) {
 	return serverLabel(resp.Header, r.base.Hostname()), nil
 }
 
-// reconnect replaces the warm connection with a new one, already open.
+// reconnect replaces the warm connection with a new one, already open. The
+// client is replaced too: it could hand out the old connection again, because
+// a transfer that hung may not have let go of it yet.
 func (r *runner) reconnect(ctx context.Context) error {
 	r.client.CloseIdleConnections()
+	r.client = newSpeedClient()
 	_, err := r.warmUp(ctx)
 	return err
 }
@@ -336,13 +390,18 @@ func (r *runner) uploadOverhead(ctx context.Context) (uploadTiming, error) {
 	return best, nil
 }
 
+// download receives size bytes and returns the transfer rate. When time runs
+// out with the data still arriving, what did arrive is the measurement: the
+// link was that slow.
 func (r *runner) download(ctx context.Context, size int64) (t transfer, err error) {
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
 	resp, err := r.get(ctx, size)
 	if err != nil {
 		return transfer{}, err
 	}
 	defer func() {
-		if closeErr := resp.Body.Close(); closeErr != nil && err == nil {
+		if closeErr := resp.Body.Close(); closeErr != nil && err == nil && !t.cut {
 			err = fmt.Errorf("close body: %w", closeErr)
 		}
 	}()
@@ -362,6 +421,10 @@ func (r *runner) download(ctx context.Context, size int64) (t transfer, err erro
 		}
 		if errors.Is(readErr, io.EOF) {
 			break
+		}
+		if errors.Is(readErr, context.DeadlineExceeded) && total > 0 {
+			elapsed := time.Since(start)
+			return transfer{bytes: total, duration: elapsed, mbps: mbps(total, elapsed), cut: true}, nil
 		}
 		if readErr != nil {
 			return transfer{bytes: total}, fmt.Errorf("read body: %w", readErr)
@@ -383,7 +446,12 @@ func (r *runner) download(ctx context.Context, size int64) (t transfer, err erro
 // clock within 1%, which remains the fallback. (curl on Windows measured
 // ~25% lower, but the server's clock showed curl itself sending slower.)
 // Upload is not slow-start corrected: it is stable from 1 MB.
+//
+// Unlike a download, an upload that times out measures nothing: part of what
+// was sent may still be in this computer's buffers.
 func (r *runner) upload(ctx context.Context, size int64, overhead uploadTiming) (transfer, error) {
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
 	t, err := r.timeUpload(ctx, size)
 	if err != nil {
 		return transfer{bytes: t.sent}, err
@@ -404,7 +472,7 @@ type timedUpload struct {
 
 func (r *runner) timeUpload(ctx context.Context, size int64) (timedUpload, error) {
 	u := r.base.JoinPath("__up")
-	body := &randomReader{rng: r.rng, remaining: size}
+	body := newRandomReader(size)
 	var reqBody io.Reader = body
 	if size == 0 {
 		reqBody = http.NoBody // a zero-length non-nil body would be sent chunked
@@ -419,7 +487,7 @@ func (r *runner) timeUpload(ctx context.Context, size int64) (timedUpload, error
 
 	start := time.Now()
 	resp, err := r.client.Do(req)
-	res := timedUpload{sent: size - body.remaining}
+	res := timedUpload{sent: body.sent.Load()}
 	if err != nil {
 		return res, err
 	}
@@ -496,31 +564,36 @@ func serverLabel(h http.Header, host string) string {
 	return host
 }
 
-// randomReader yields n pseudo-random bytes: incompressible, so nothing on
-// the path can shrink the upload, and generated on the fly instead of keeping
-// a large buffer in memory.
+// randomReader yields a number of pseudo-random bytes: incompressible, so
+// nothing on the path can shrink the upload, and generated on the fly instead
+// of keeping a large buffer in memory.
+//
+// Each upload has its own, and sent is atomic, because the HTTP client may
+// still be reading the body for a moment after a failed request returns.
 type randomReader struct {
-	rng       *rand.ChaCha8
-	remaining int64
+	rng  *rand.ChaCha8
+	size int64
+	sent atomic.Int64
+}
+
+// newRandomReader seeds the generator from the OS CSPRNG. The bytes only need
+// to be incompressible, not secret; a fresh seed avoids sending the same bytes
+// every time.
+func newRandomReader(size int64) *randomReader {
+	var seed [32]byte
+	_, _ = cryptorand.Read(seed[:]) // never fails (Go 1.24+: crypto/rand.Read panics instead)
+	return &randomReader{rng: rand.NewChaCha8(seed), size: size}
 }
 
 func (r *randomReader) Read(p []byte) (int, error) {
-	if r.remaining <= 0 {
+	remaining := r.size - r.sent.Load()
+	if remaining <= 0 {
 		return 0, io.EOF
 	}
-	if int64(len(p)) > r.remaining {
-		p = p[:r.remaining]
+	if int64(len(p)) > remaining {
+		p = p[:remaining]
 	}
 	n, _ := r.rng.Read(p) // ChaCha8.Read always fills p and returns a nil error
-	r.remaining -= int64(n)
+	r.sent.Add(int64(n))
 	return n, nil
-}
-
-// newPayloadSource seeds the payload generator from the OS CSPRNG. The bytes
-// only need to be incompressible, not secret; a fresh seed avoids sending the
-// same bytes every time.
-func newPayloadSource() *rand.ChaCha8 {
-	var seed [32]byte
-	_, _ = cryptorand.Read(seed[:]) // never fails (Go 1.24+: crypto/rand.Read panics instead)
-	return rand.NewChaCha8(seed)
 }

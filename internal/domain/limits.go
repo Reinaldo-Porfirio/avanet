@@ -37,7 +37,7 @@ const poorDowntime = 5 * time.Minute
 // its poor limit, good only if every measured metric is within its good
 // limit, fair otherwise. With nothing measured the grade is unknown.
 func (l Limits) Grade(m Measured) Quality {
-	if !m.HasLatency && !m.HasDownload && !m.HasUpload {
+	if !m.HasLatency && !m.HasDownload && !m.HasUpload && m.Downtime == 0 {
 		return QualityUnknown
 	}
 	if l.isPoor(m) {

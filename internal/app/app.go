@@ -13,6 +13,7 @@ import (
 
 	"github.com/Reinaldo-Porfirio/avanet/internal/buildinfo"
 	"github.com/Reinaldo-Porfirio/avanet/internal/config"
+	"github.com/Reinaldo-Porfirio/avanet/internal/storage"
 )
 
 // Exit codes returned by Main.
@@ -87,6 +88,9 @@ func Main(ctx context.Context, args []string, env Env) int {
 		printUsage(env.Stderr)
 		return ExitUsage
 	case errors.Is(err, errReported):
+		return ExitFailure
+	case errors.Is(err, storage.ErrSchemaTooNew):
+		fmt.Fprintln(env.Stderr, "Este histórico foi gravado por uma versão mais nova do AvaNet. Instale a versão mais recente para continuar; nada foi alterado.")
 		return ExitFailure
 	default:
 		fmt.Fprintf(env.Stderr, "erro: %v\n", err)

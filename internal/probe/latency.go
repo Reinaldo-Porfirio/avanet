@@ -14,7 +14,8 @@ import (
 	"github.com/Reinaldo-Porfirio/avanet/internal/domain"
 )
 
-// Echoer sends ICMP echo requests ("pings") to one address.
+// Echoer measures round trips to one address: with pings (ICMPEchoer) or, where
+// those are blocked, with connections (HTTPSEchoer).
 type Echoer interface {
 	Echo(ctx context.Context, target netip.Addr, opts EchoOptions) (EchoResult, error)
 }

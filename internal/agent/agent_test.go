@@ -15,6 +15,7 @@ import (
 
 	"github.com/Reinaldo-Porfirio/avanet/internal/domain"
 	"github.com/Reinaldo-Porfirio/avanet/internal/probe"
+	"github.com/Reinaldo-Porfirio/avanet/internal/storage"
 )
 
 // fakeClock jumps forward instead of sleeping, so hours of monitoring run
@@ -67,6 +68,14 @@ type scenario struct {
 	onStart     func(a *Agent)        // called before Run
 	onWait      func(a *Agent, n int) // called during the n-th wait between rounds
 	profile     domain.ProfileID      // empty: Completo
+	// What can go wrong around the agent (see simulation_test.go).
+	start   time.Time                               // zero: 08:00 of the test day
+	prepare func(db *storage.DB)                    // fills the database before the start
+	store   func(Store) Store                       // wraps the store, to inject failures
+	onProbe func(clock *fakeClock, round int)       // runs in the middle of a latency round
+	onSpeed func(clock *fakeClock, test int) error  // runs in the middle of a speed test
+	network func(round int) (domain.Network, error) // nil: always the home Wi-Fi
+	web     func(round int) bool                    // reachable over HTTPS; nil: only when pings are
 }
 
 type runResult struct {
@@ -75,10 +84,17 @@ type runResult struct {
 	status     Status
 }
 
-func run(t *testing.T, sc scenario) runResult {
+func run(t *testing.T, sc *scenario) *runResult {
 	t.Helper()
 	db, path := openDBAt(t)
-	clock := &fakeClock{now: time.Date(2026, 11, 5, 8, 0, 0, 0, time.Local), sleeps: map[int]time.Duration{}}
+	start := sc.start
+	if start.IsZero() {
+		start = time.Date(2026, 11, 5, 8, 0, 0, 0, time.Local)
+	}
+	clock := &fakeClock{now: start, sleeps: map[int]time.Duration{}}
+	if sc.prepare != nil {
+		sc.prepare(db)
+	}
 	for round, d := range sc.sleepBefore {
 		clock.sleeps[round] = d // the wait before round i is the i-th wait
 	}
@@ -95,9 +111,24 @@ func run(t *testing.T, sc scenario) runResult {
 	}
 
 	speed, calls := fakeSpeed(nil, 86*domain.MB, 11*domain.MB, 97*domain.MB)
+	transfer := speed.Run
+	speed.Run = func(ctx context.Context, limits domain.TransferLimits) (domain.SpeedResult, error) {
+		start := clock.Now()
+		result, err := transfer(ctx, limits)
+		result.Start = start
+		if sc.onSpeed != nil {
+			if err := sc.onSpeed(clock, len(*calls)); err != nil {
+				return domain.SpeedResult{Start: start, BytesDown: domain.MB}, err
+			}
+		}
+		return result, err
+	}
 	round := 0
-	src := Sources{
+	src := &Sources{
 		Network: func() (domain.Network, error) {
+			if sc.network != nil {
+				return sc.network(round)
+			}
 			n := homeWiFi
 			n.Gateway = netip.MustParseAddr("192.168.0.1")
 			return n, nil
@@ -106,6 +137,9 @@ func run(t *testing.T, sc scenario) runResult {
 		Latency: func(_ context.Context, gw netip.Addr, targets []probe.Target) (probe.Round, error) {
 			r := probe.Round{Start: clock.Now(), Gateway: &probe.TargetResult{
 				Target: probe.Target{Name: "gateway", Addr: gw}, Stats: stats(t, 2, time.Millisecond, time.Millisecond)}}
+			if sc.onProbe != nil {
+				sc.onProbe(clock, round)
+			}
 			for _, target := range targets {
 				s := stats(t, 2)
 				if sc.reachable == nil || sc.reachable(round) {
@@ -116,6 +150,17 @@ func run(t *testing.T, sc scenario) runResult {
 			round++
 			return r, nil
 		},
+		Web: func(_ context.Context, _ netip.Addr, targets []probe.Target) (probe.Round, error) {
+			r := probe.Round{Start: clock.Now()}
+			for _, target := range targets {
+				s := stats(t, 3)
+				if sc.web != nil && sc.web(round-1) {
+					s = stats(t, 3, 14*time.Millisecond, 14*time.Millisecond, 14*time.Millisecond)
+				}
+				r.Internet = append(r.Internet, probe.TargetResult{Target: target, Stats: s})
+			}
+			return r, nil
+		},
 		Speed: speed,
 	}
 	profileID := sc.profile
@@ -123,7 +168,11 @@ func run(t *testing.T, sc scenario) runResult {
 		profileID = domain.ProfileComplete // a round per minute
 	}
 	profile, _ := domain.ProfileByID(profileID)
-	a, err := New(&Config{Profile: profile, Logger: discardLogger(), Clock: clock, Reports: sc.reports}, src, db)
+	var store Store = db
+	if sc.store != nil {
+		store = sc.store(db)
+	}
+	a, err := New(&Config{Profile: profile, Logger: discardLogger(), Clock: clock, Reports: sc.reports}, src, store)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +183,7 @@ func run(t *testing.T, sc scenario) runResult {
 	if err := a.Run(ctx); err != nil {
 		t.Fatal(err)
 	}
-	return runResult{db: newDBView(t, path), speedCalls: len(*calls), status: a.Status()}
+	return &runResult{db: newDBView(t, path), speedCalls: len(*calls), status: a.Status()}
 }
 
 func discardLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
@@ -149,7 +198,7 @@ func stats(t *testing.T, sent int, rtts ...time.Duration) domain.LatencyStats {
 }
 
 func TestAgentRecordsRoundsAndSchedulesSpeedTests(t *testing.T) {
-	res := run(t, scenario{rounds: 180}) // 3 hours
+	res := run(t, &scenario{rounds: 180}) // 3 hours
 
 	if got := res.db.count("SELECT COUNT(DISTINCT at_ms) FROM latency_samples"); got != 180 {
 		t.Errorf("recorded %d rounds, want 180", got)
@@ -191,7 +240,7 @@ func TestAgentRecordsRoundsAndSchedulesSpeedTests(t *testing.T) {
 
 func TestAgentDetectsOutages(t *testing.T) {
 	// Rounds 10-14 unreachable: an outage from round 10 until round 15.
-	res := run(t, scenario{rounds: 30, reachable: func(i int) bool { return i < 10 || i >= 15 }})
+	res := run(t, &scenario{rounds: 30, reachable: func(i int) bool { return i < 10 || i >= 15 }})
 
 	if got := res.db.count("SELECT COUNT(*) FROM outages"); got != 1 {
 		t.Fatalf("%d outages, want 1", got)
@@ -202,7 +251,7 @@ func TestAgentDetectsOutages(t *testing.T) {
 }
 
 func TestAgentTreatsSleepAsGapNotOutage(t *testing.T) {
-	res := run(t, scenario{
+	res := run(t, &scenario{
 		rounds:      20,
 		reachable:   func(i int) bool { return i != 9 && i != 10 },
 		sleepBefore: map[int]time.Duration{10: 2 * time.Hour}, // laptop lid closed
@@ -220,7 +269,7 @@ func TestAgentTreatsSleepAsGapNotOutage(t *testing.T) {
 }
 
 func TestAgentRunsRequestedSpeedTest(t *testing.T) {
-	res := run(t, scenario{rounds: 3, onStart: func(a *Agent) { a.RequestSpeedTest(); a.RequestSpeedTest() }})
+	res := run(t, &scenario{rounds: 3, onStart: func(a *Agent) { a.RequestSpeedTest(); a.RequestSpeedTest() }})
 
 	// Round 1 runs the day's first scheduled test; the two requests (the
 	// second ignored while one is pending) add one manual test.
@@ -240,7 +289,7 @@ func TestAgentAppliesSettingsWithoutRestarting(t *testing.T) {
 	budget := domain.DefaultDataBudget()
 	budget.MobileEnabled = true
 	var agent *Agent
-	run(t, scenario{rounds: 2, onStart: func(a *Agent) {
+	run(t, &scenario{rounds: 2, onStart: func(a *Agent) {
 		agent = a
 		if err := a.ApplySettings(&gaming, budget); err != nil {
 			t.Fatal(err)
@@ -255,7 +304,7 @@ func TestAgentAppliesSettingsWithoutRestarting(t *testing.T) {
 // the round right after the change still arrives on the old schedule.
 func TestShorterIntervalIsNotMistakenForSleep(t *testing.T) {
 	complete, _ := domain.ProfileByID(domain.ProfileComplete)
-	res := run(t, scenario{
+	res := run(t, &scenario{
 		rounds: 6, profile: domain.ProfileBasic, // 5 minutes between rounds
 		onWait: func(a *Agent, n int) {
 			if n == 2 {
@@ -278,7 +327,7 @@ func TestShorterIntervalIsNotMistakenForSleep(t *testing.T) {
 func TestApplySettingsRejectsInvalidValues(t *testing.T) {
 	complete, _ := domain.ProfileByID(domain.ProfileComplete)
 	var invalid, bad error
-	run(t, scenario{rounds: 1, onStart: func(a *Agent) {
+	run(t, &scenario{rounds: 1, onStart: func(a *Agent) {
 		invalid = a.ApplySettings(&domain.Profile{}, domain.DefaultDataBudget())
 		broken := domain.DefaultDataBudget()
 		broken.Fixed.DailyBytes = 1
@@ -290,7 +339,7 @@ func TestApplySettingsRejectsInvalidValues(t *testing.T) {
 }
 
 func TestStatusDescribesTheConnection(t *testing.T) {
-	res := run(t, scenario{rounds: 1})
+	res := run(t, &scenario{rounds: 1})
 	if res.status.SSID != "Casa" || res.status.SignalPercent != 90 || !res.status.HasGateway {
 		t.Errorf("status = %+v", res.status)
 	}
@@ -315,10 +364,11 @@ func TestAgentClosesOutageLeftOpenByPreviousRun(t *testing.T) {
 	}
 
 	speed, _ := fakeSpeed(nil, 0, 0, 0)
-	a, err := New(&Config{Profile: domain.Profiles()[0], Logger: discardLogger()}, Sources{
+	a, err := New(&Config{Profile: domain.Profiles()[0], Logger: discardLogger()}, &Sources{
 		Network: func() (domain.Network, error) { return domain.Network{}, nil },
 		WiFi:    func() (domain.WiFi, error) { return domain.WiFi{}, nil },
 		Latency: func(context.Context, netip.Addr, []probe.Target) (probe.Round, error) { return probe.Round{}, nil },
+		Web:     func(context.Context, netip.Addr, []probe.Target) (probe.Round, error) { return probe.Round{}, nil },
 		Speed:   speed,
 	}, db)
 	if err != nil {
@@ -344,7 +394,7 @@ func (r *recordingTicker) Tick(context.Context, time.Time) error {
 
 func TestAgentTicksReportsAndSurvivesTheirFailure(t *testing.T) {
 	ticker := &recordingTicker{err: errors.New("report failed")}
-	res := run(t, scenario{rounds: 5, reports: ticker})
+	res := run(t, &scenario{rounds: 5, reports: ticker})
 
 	if ticker.calls != 5 {
 		t.Errorf("Tick called %d times, want once per round", ticker.calls)
@@ -355,7 +405,7 @@ func TestAgentTicksReportsAndSurvivesTheirFailure(t *testing.T) {
 }
 
 func TestNewRejectsIncompleteConfiguration(t *testing.T) {
-	if _, err := New(&Config{}, Sources{}, nil); err == nil {
+	if _, err := New(&Config{}, &Sources{}, nil); err == nil {
 		t.Error("empty configuration accepted")
 	}
 }

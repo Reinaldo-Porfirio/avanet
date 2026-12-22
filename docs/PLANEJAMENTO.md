@@ -99,7 +99,8 @@ Outros achados:
 | Dos 17 downloads abaixo de 200 Mbps sem uso local, 6 **despencaram no meio do teste** (ex.: um degrau acima de 80 Mbps, o seguinte a 16). Como só o último degrau vira resultado, um engasgo passageiro reprovava o mínimo do plano por 30 dias. | A transferência que despenca é repetida (seção 6). |
 | Ignorar testes lentos quando o ping está normal foi **descartado**: congestionamento na operadora também pode deixar o ping normal, e a regra esconderia um problema real. | Medir de novo em vez de descartar. |
 | O servidor de velocidade passou a responder em **~65 ms** (eram 15–17 ms na Fase 3): a Cloudflare encaminha para um datacenter mais distante. Uma conexão só, nessa distância, mede menos que um medidor com várias conexões (558 × 744 Mbps, uma comparação). | Limitação conhecida. Avaliar várias conexões em paralelo é um passo separado. |
-| No degrau de 50 MB a repetição não cabe no teto de 100 MB. | Aceito: vale a primeira medição. |
+| No degrau de 50 MB a repetição não cabe no teto de 100 MB. | Repete-se com o maior degrau que ainda couber (seção 6). |
+| 15 de 245 testes falharam por completo, 12 deles com o download parado até estourar 60 s. Só o log sabia. | Transferência travada é abandonada em 20 s e repetida; teste que falha é refeito em 15 min (seção 6). |
 
 ### Riscos
 
@@ -191,9 +192,15 @@ A rede móvel se liga em **Ajustes** no painel, que também define os limites di
   transferência dura ≥ 1 s ou o próximo degrau não cabe no teto. Uma internet lenta não gasta
   dados à toa e uma rápida ainda é bem medida.
 - **Engasgo no meio do teste:** se a última transferência sair com menos da metade da velocidade
-  que o mesmo teste já tinha alcançado, ela é repetida **uma vez**, numa conexão nova e dentro do
-  mesmo teto. Vale a mais rápida das duas: um engasgo só atrasa, e uma internet lenta sai lenta
+  que o mesmo teste já tinha alcançado, **ou travar, ou a conexão cair**, ela é repetida **uma vez**,
+  numa conexão nova e dentro do mesmo teto (com um degrau menor, se o mesmo não couber). Vale a mais rápida das duas: um engasgo só atrasa, e uma internet lenta sai lenta
   nas duas. O log registra quando houve repetição (`down_repeated`, `up_repeated`).
+- **Transferência travada:** cada uma tem 20 s. O degrau anterior, no máximo 10 vezes menor, levou
+  menos de 1 s, então passar de 20 s já é velocidade abaixo da metade. No download, o que chegou até
+  ali vale como medição; no upload não, porque parte pode estar só na memória do PC. Se nem a
+  conexão nova abrir, é queda, não velocidade. O teste inteiro tem no máximo 2 minutos.
+- **Teste automático que falha** é refeito **uma vez** após 15 minutos, para um momento ruim não
+  deixar horas sem medição. Falhou de novo, espera o intervalo normal.
 - **Uso local:** os contadores da placa de rede antes e depois do teste mostram se outros
   programas usaram a rede ao mesmo tempo (excesso > 15% do teste e > 1 MB); o resultado sai
   marcado como "pode estar abaixo do real".
@@ -334,11 +341,37 @@ sem afastar quem não entende de rede:
 - **Sessões (cobertura):** cada inicialização abre uma sessão, estendida a cada rodada. Uma pausa
   maior que 3 intervalos (suspensão/hibernação) fecha a sessão e abre outra; ela não conta como
   cobertura nem como queda.
+- **Rede que bloqueia ping** (empresa, escola, VPN): se nenhum alvo responde ao ping, o agente
+  tenta os mesmos alvos por HTTPS (porta 443). Só é queda se os dois falharem. A partir da segunda
+  rodada seguida assim, a latência passa a ser o tempo do handshake TCP. O certificado do servidor é
+  conferido, para a tela de login de um hotel não passar por internet.
 - **Agenda dos testes de velocidade:** mantém o intervalo do perfil enquanto o orçamento do dia
   permite; senão espalha os testes que cabem até a meia-noite (ex.: 13 testes em 16 h → um a
   cada ~74 min), para a noite não ficar sem medição. Um teste extra roda quando a latência
   dobra e sobe 30 ms acima da média recente (no máximo 1 por hora). O agendamento usa o relógio
   do agente e sobrevive a reinícios (último teste lido do banco).
+
+### Resistência a falhas (2026-12-22)
+
+Cenários simulados de propósito; cada regra tem teste (`internal/agent/simulation_test.go` e os
+testes de cada pacote).
+
+| Cenário | Comportamento |
+|---|---|
+| Relógio do PC muda (para trás ou para a frente) | Igual a uma suspensão: fecha a sessão e a queda no último momento observado e começa outra. Tempo sobreposto conta uma vez na cobertura. |
+| Relógio anos adiantado (bateria da placa-mãe) | O histórico não é apagado por "vencido": só há limpeza se 7 dias do período de retenção tiverem medições. Teste ou sessão com data futura não trava a agenda. |
+| PC suspenso **no meio** de uma rodada ou teste | A medição é descartada e o tempo dormindo não conta como monitorado. |
+| Disco cheio ou banco travado | O monitoramento continua; a queda fica na memória até ser gravada. Sem conseguir gravar, não há teste de velocidade (o consumo não seria cobrado). |
+| Banco danificado ao iniciar | O arquivo é guardado como `avanet.db.danificado-<data>`, um novo começa e o usuário é avisado. Banco de versão mais nova **não** é trocado: o app para e pede atualização. |
+| Boletim salvo danificado | É refeito dos dados brutos; sem eles, só aquele dia se perde. |
+| Notificação que nunca funciona | Não impede mais a limpeza dos dados antigos. |
+| Log preso por outro programa | A linha vai para o arquivo atual; a rotação é tentada de novo na próxima. |
+| Horário de verão que começa à meia-noite | O dia começa à 01:00 (`domain.LocalDayStart`). |
+
+Limitações conhecidas:
+- **Só o DNS fora do ar** não aparece: os alvos são endereços IP. A navegação falha, o ping não.
+- **Wi-Fi desligado pelo próprio usuário** conta como queda: o agente não sabe a intenção.
+- Uma falha de teste de velocidade só aparece no log e no aviso da aba Agora, não no boletim.
 
 **Por que painel web local e não janela nativa?** O Go não tem uma biblioteca de interface
 nativa madura e simples para Windows. HTML+JS dá gráficos bons de graça, é o mesmo modelo do

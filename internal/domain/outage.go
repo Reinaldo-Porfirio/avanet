@@ -49,6 +49,9 @@ func NewOutageDetector(threshold int) (*OutageDetector, error) {
 	return &OutageDetector{threshold: threshold}, nil
 }
 
+// Reset forgets every check so far, as if the detector were new.
+func (d *OutageDetector) Reset() { *d = OutageDetector{threshold: d.threshold} }
+
 // Observe records one connectivity check. Checks must be given in time order.
 func (d *OutageDetector) Observe(at time.Time, reachable bool) (OutageEvent, error) {
 	if !d.last.IsZero() && at.Before(d.last) {

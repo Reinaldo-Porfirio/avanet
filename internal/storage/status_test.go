@@ -66,3 +66,22 @@ func TestLatestRoundAndSpeedTest(t *testing.T) {
 		t.Errorf("round trip:\n got %+v\nwant %+v", got, want)
 	}
 }
+
+// After the clock is moved back, the new session overlaps the previous one.
+func TestCoverageCountsOverlappingSessionsOnce(t *testing.T) {
+	db := openTestDB(t)
+	ctx := t.Context()
+	for _, span := range [][2]time.Duration{{0, 4 * time.Hour}, {3 * time.Hour, 5 * time.Hour}} {
+		id, err := db.StartSession(ctx, t0.Add(span[0]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Beat(ctx, id, t0.Add(span[1])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := db.Coverage(ctx, t0, t0.Add(24*time.Hour))
+	if err != nil || got != 5*time.Hour {
+		t.Errorf("coverage = %v, err = %v; want 5h", got, err)
+	}
+}
