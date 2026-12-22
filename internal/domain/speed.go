@@ -30,6 +30,10 @@ type SpeedResult struct {
 	// lasted long enough, so a very fast link may be underestimated.
 	DownloadCapped bool
 	UploadCapped   bool
+	// DownloadRepeated/UploadRepeated: the speed collapsed in the middle of
+	// the test, so the transfer was repeated to tell a stall from a slow link.
+	DownloadRepeated bool
+	UploadRepeated   bool
 	// LocalTraffic: other programs used the network during the test, so the
 	// result may be lower than what the connection can deliver.
 	LocalTraffic bool

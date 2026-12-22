@@ -92,6 +92,15 @@ Outros achados:
 | As respostas da Cloudflare trazem **IP, cidade e coordenadas do usuário** em cabeçalhos `cf-meta-*`. | O cliente nunca lê esses cabeçalhos; o servidor é identificado pelo `CF-RAY` (datacenter). |
 | Um teste completo num link de ~700/100 Mbps usa **~130 MB** (90 MB down + 40 MB up). | 2 GB/dia comportam ~15 testes. Perfis com teste de hora em hora precisam de ajuste no agendador (Fase 4). |
 
+### Resultado do uso real (nov–dez/2026, 229 testes em 34 dias)
+
+| Achado | Consequência |
+|---|---|
+| Dos 17 downloads abaixo de 200 Mbps sem uso local, 6 **despencaram no meio do teste** (ex.: um degrau acima de 80 Mbps, o seguinte a 16). Como só o último degrau vira resultado, um engasgo passageiro reprovava o mínimo do plano por 30 dias. | A transferência que despenca é repetida (seção 6). |
+| Ignorar testes lentos quando o ping está normal foi **descartado**: congestionamento na operadora também pode deixar o ping normal, e a regra esconderia um problema real. | Medir de novo em vez de descartar. |
+| O servidor de velocidade passou a responder em **~65 ms** (eram 15–17 ms na Fase 3): a Cloudflare encaminha para um datacenter mais distante. Uma conexão só, nessa distância, mede menos que um medidor com várias conexões (558 × 744 Mbps, uma comparação). | Limitação conhecida. Avaliar várias conexões em paralelo é um passo separado. |
+| No degrau de 50 MB a repetição não cabe no teto de 100 MB. | Aceito: vale a primeira medição. |
+
 ### Riscos
 
 1. **Endpoints da Cloudflare não têm termos publicados para uso por terceiros** (são os mesmos
@@ -181,6 +190,10 @@ A rede móvel se liga em **Ajustes** no painel, que também define os limites di
 - **Teste com tamanho crescente:** degraus de 0,1 → 1 → 4 → 10 → 25 → 50 MB; para quando uma
   transferência dura ≥ 1 s ou o próximo degrau não cabe no teto. Uma internet lenta não gasta
   dados à toa e uma rápida ainda é bem medida.
+- **Engasgo no meio do teste:** se a última transferência sair com menos da metade da velocidade
+  que o mesmo teste já tinha alcançado, ela é repetida **uma vez**, numa conexão nova e dentro do
+  mesmo teto. Vale a mais rápida das duas: um engasgo só atrasa, e uma internet lenta sai lenta
+  nas duas. O log registra quando houve repetição (`down_repeated`, `up_repeated`).
 - **Uso local:** os contadores da placa de rede antes e depois do teste mostram se outros
   programas usaram a rede ao mesmo tempo (excesso > 15% do teste e > 1 MB); o resultado sai
   marcado como "pode estar abaixo do real".
