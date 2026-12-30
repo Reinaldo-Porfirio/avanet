@@ -534,11 +534,31 @@ func (a *Agent) runSpeedTest(ctx context.Context, network domain.Network, netID 
 	if err := a.store.SaveSpeedTest(ctx, netID, trigger, &out.Result); err != nil {
 		a.log.Error("save speed test failed", "error", err)
 	}
-	a.log.Info("speed test", "trigger", trigger, "down_mbps", out.Result.DownloadMbps,
-		"up_mbps", out.Result.UploadMbps, "bytes", out.Result.BytesUsed(),
-		"down_repeated", out.Result.DownloadRepeated, "up_repeated", out.Result.UploadRepeated)
+	a.logSpeedTest(trigger, &out.Result)
 	result := out.Result
 	a.updateStatus(func(s *Status) { s.LastSpeed, s.SpeedNotice = &result, "" })
+}
+
+// logSpeedTest records a test. When a transfer was repeated, both measurements
+// go along, to tell later which one became the result.
+func (a *Agent) logSpeedTest(trigger storage.SpeedTrigger, r *domain.SpeedResult) {
+	attrs := []any{
+		"trigger", trigger, "down_mbps", r.DownloadMbps, "up_mbps", r.UploadMbps, "bytes", r.BytesUsed(),
+		"down_repeated", r.DownloadRepeat != nil, "up_repeated", r.UploadRepeat != nil,
+	}
+	if r.DownloadRepeat != nil {
+		attrs = append(attrs, repeatGroup("down_repeat", *r.DownloadRepeat))
+	}
+	if r.UploadRepeat != nil {
+		attrs = append(attrs, repeatGroup("up_repeat", *r.UploadRepeat))
+	}
+	a.log.Info("speed test", attrs...)
+}
+
+func repeatGroup(name string, r domain.TransferRepeat) slog.Attr {
+	return slog.Group(name,
+		"first_mbps", r.First.Mbps, "first_bytes", r.First.Bytes,
+		"second_mbps", r.Second.Mbps, "second_bytes", r.Second.Bytes)
 }
 
 // errPaused discards a speed test during which the computer slept.

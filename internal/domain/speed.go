@@ -30,13 +30,25 @@ type SpeedResult struct {
 	// lasted long enough, so a very fast link may be underestimated.
 	DownloadCapped bool
 	UploadCapped   bool
-	// DownloadRepeated/UploadRepeated: the speed collapsed in the middle of
-	// the test, so the transfer was repeated to tell a stall from a slow link.
-	DownloadRepeated bool
-	UploadRepeated   bool
+	// DownloadRepeat/UploadRepeat: a transfer looked wrong, so it was repeated
+	// to tell a stall from a slow link. Nil when nothing was repeated.
+	DownloadRepeat *TransferRepeat
+	UploadRepeat   *TransferRepeat
 	// LocalTraffic: other programs used the network during the test, so the
 	// result may be lower than what the connection can deliver.
 	LocalTraffic bool
+}
+
+// TransferRepeat holds both measurements of a transfer that was repeated, so
+// that it can be checked later which one became the result.
+type TransferRepeat struct {
+	First, Second TransferRate
+}
+
+// TransferRate is the outcome of one transfer. Mbps is 0 when it failed.
+type TransferRate struct {
+	Bytes int64
+	Mbps  float64
 }
 
 // BytesUsed is the total data the test consumed.

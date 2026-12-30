@@ -101,6 +101,7 @@ Outros achados:
 | O servidor de velocidade passou a responder em **~65 ms** (eram 15–17 ms na Fase 3): a Cloudflare encaminha para um datacenter mais distante. Uma conexão só, nessa distância, mede menos que um medidor com várias conexões (558 × 744 Mbps, uma comparação). | Limitação conhecida. Avaliar várias conexões em paralelo é um passo separado. |
 | No degrau de 50 MB a repetição não cabe no teto de 100 MB. | Repete-se com o maior degrau que ainda couber (seção 6). |
 | 15 de 245 testes falharam por completo, 12 deles com o download parado até estourar 60 s. Só o log sabia. | Transferência travada é abandonada em 20 s e repetida; teste que falha é refeito em 15 min (seção 6). |
+| Dois uploads (10/12 e 29/12) saíram como **0,2–0,3 Mbps**: o engasgo pegou o primeiro degrau, de 0,1 MB, e o teste terminou ali, sem nada com que comparar. | Os degraus de 0,1 e 1 MB só viram resultado depois de repetidos (seção 6). |
 
 ### Riscos
 
@@ -193,8 +194,14 @@ A rede móvel se liga em **Ajustes** no painel, que também define os limites di
   dados à toa e uma rápida ainda é bem medida.
 - **Engasgo no meio do teste:** se a última transferência sair com menos da metade da velocidade
   que o mesmo teste já tinha alcançado, **ou travar, ou a conexão cair**, ela é repetida **uma vez**,
-  numa conexão nova e dentro do mesmo teto (com um degrau menor, se o mesmo não couber). Vale a mais rápida das duas: um engasgo só atrasa, e uma internet lenta sai lenta
-  nas duas. O log registra quando houve repetição (`down_repeated`, `up_repeated`).
+  numa conexão nova e dentro do mesmo teto (com um degrau menor, se o mesmo não couber). Vale a
+  mais rápida das duas: um engasgo só atrasa, e uma internet lenta sai lenta nas duas. O log
+  registra a repetição (`down_repeated`, `up_repeated`) e as duas medições (`down_repeat`, `up_repeat`).
+- **Engasgo logo no começo:** se o teste for terminar no degrau de 0,1 ou de 1 MB, ainda não há
+  velocidade confiável com que comparar, e o resultado só vale depois de repetido. Custa no máximo
+  1 MB a mais, e só em internet lenta ou engasgada (no upload por dados móveis, a repetição de 1 MB
+  não cabe no teto e vale a primeira medição). Se o engasgo durar as duas tentativas, o
+  resultado sai lento mesmo.
 - **Transferência travada:** cada uma tem 20 s. O degrau anterior, no máximo 10 vezes menor, levou
   menos de 1 s, então passar de 20 s já é velocidade abaixo da metade. No download, o que chegou até
   ali vale como medição; no upload não, porque parte pode estar só na memória do PC. Se nem a

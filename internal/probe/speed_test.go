@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"slices"
 	"strconv"
 	"sync/atomic"
@@ -130,9 +131,10 @@ func TestSpeedRunStopsWhenTransferIsLongEnough(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Any transfer lasts more than 1ns: only the first ladder step runs.
-	if res.BytesDown != transferLadder[0] || res.BytesUp != transferLadder[0] {
-		t.Errorf("bytes down/up = %d/%d, want %d each", res.BytesDown, res.BytesUp, transferLadder[0])
+	// Any transfer lasts more than 1ns: only the first ladder step runs, twice
+	// because so small a step is never taken for the result unconfirmed.
+	if want := 2 * transferLadder[0]; res.BytesDown != want || res.BytesUp != want {
+		t.Errorf("bytes down/up = %d/%d, want %d each", res.BytesDown, res.BytesUp, want)
 	}
 	if res.DownloadCapped || res.UploadCapped {
 		t.Error("test reached its target duration; it must not be flagged as capped")
@@ -325,6 +327,33 @@ func TestProgressiveRepeatsStalledTransfer(t *testing.T) {
 			wantMbps:     40,
 			wantRepeated: true,
 		},
+		"stall in the very first step: nothing to compare with, so look again": {
+			limit:        100 * mb,
+			steps:        []step{{mbps: 0.23}, {mbps: 50}, {mbps: 100}, {mbps: 110}, {mbps: 60}},
+			wantSizes:    []int64{100_000, 0, 100_000, mb, 4 * mb, 10 * mb},
+			wantMbps:     60,
+			wantRepeated: true,
+		},
+		"stall in the 1 MB step: the first one is too small to compare with": {
+			limit:        100 * mb,
+			steps:        []step{{mbps: 50}, {mbps: 3}, {mbps: 200}, {mbps: 390}, {mbps: 38}},
+			wantSizes:    []int64{100_000, mb, 0, mb, 4 * mb, 10 * mb},
+			wantMbps:     38,
+			wantRepeated: true,
+		},
+		"very slow link: slow both times, and it costs only the smallest step": {
+			limit:        100 * mb,
+			steps:        []step{{mbps: 0.3}, {mbps: 0.25}},
+			wantSizes:    []int64{100_000, 0, 100_000},
+			wantMbps:     0.3,
+			wantRepeated: true,
+		},
+		"slow link on a small budget: no room for a second look": {
+			limit:     2 * mb,
+			steps:     []step{{mbps: 50}, {mbps: 3}},
+			wantSizes: []int64{100_000, mb},
+			wantMbps:  3,
+		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -336,11 +365,49 @@ func TestProgressiveRepeatsStalledTransfer(t *testing.T) {
 			if !slices.Equal(script.sizes, tt.wantSizes) {
 				t.Errorf("transfers = %v, want %v", script.sizes, tt.wantSizes)
 			}
-			if res.mbps != tt.wantMbps || res.repeated != tt.wantRepeated || res.capped != tt.wantCapped {
+			if res.mbps != tt.wantMbps || (res.repeat != nil) != tt.wantRepeated || res.capped != tt.wantCapped {
 				t.Errorf("result = %+v, want %v Mbps, repeated %v, capped %v", res, tt.wantMbps, tt.wantRepeated, tt.wantCapped)
 			}
 			if res.used > tt.limit {
 				t.Errorf("used %d bytes, over the limit of %d", res.used, tt.limit)
+			}
+		})
+	}
+}
+
+// The two measurements are kept, or nobody could tell which one counted.
+func TestProgressiveReportsBothMeasurements(t *testing.T) {
+	failed := errors.New("connection reset")
+	healthy := []step{{mbps: 50}, {mbps: 200}, {mbps: 400}}
+	tests := map[string]struct {
+		steps []step
+		want  *domain.TransferRepeat
+	}{
+		"nothing repeated": {steps: []step{{mbps: 390}, {mbps: 380}, {mbps: 300}}},
+		"slow, then fast": {
+			steps: []step{{mbps: 38}, {mbps: 500}, {mbps: 180}},
+			want: &domain.TransferRepeat{
+				First:  domain.TransferRate{Bytes: 10 * domain.MB, Mbps: 38},
+				Second: domain.TransferRate{Bytes: 10 * domain.MB, Mbps: 500},
+			},
+		},
+		"failed, then fast": {
+			steps: []step{{err: failed}, {mbps: 500}, {mbps: 180}},
+			want: &domain.TransferRepeat{
+				First:  domain.TransferRate{Bytes: 5 * domain.MB},
+				Second: domain.TransferRate{Bytes: 10 * domain.MB, Mbps: 500},
+			},
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			script := &ladderScript{steps: slices.Concat(healthy, tt.steps)}
+			res, err := progressive(t.Context(), 100*domain.MB, time.Second, script.run, script.reconnect)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(res.repeat, tt.want) {
+				t.Errorf("repeat = %+v, want %+v", res.repeat, tt.want)
 			}
 		})
 	}
@@ -403,13 +470,13 @@ func TestSpeedRunRepeatsStallOverNewConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := int64(9_100_000); res.BytesDown != want || !res.DownloadRepeated {
-		t.Errorf("BytesDown = %d, repeated = %v; want %d with the 4 MB transfer repeated", res.BytesDown, res.DownloadRepeated, want)
+	if want := int64(9_100_000); res.BytesDown != want || res.DownloadRepeat == nil {
+		t.Errorf("BytesDown = %d, repeated = %v; want %d with the 4 MB transfer repeated", res.BytesDown, res.DownloadRepeat != nil, want)
 	}
 	if res.DownloadMbps < 100 {
 		t.Errorf("DownloadMbps = %v: the stall was taken for the speed of the link", res.DownloadMbps)
 	}
-	if res.UploadRepeated {
+	if res.UploadRepeat != nil {
 		t.Error("the upload did not stall")
 	}
 	// Three idle-latency samples, the test's connection and the new one.
@@ -431,7 +498,7 @@ func TestSpeedRunSurvivesHang(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !res.DownloadRepeated || res.UploadRepeated || res.DownloadMbps < 100 {
+		if res.DownloadRepeat == nil || res.UploadRepeat != nil || res.DownloadMbps < 100 {
 			t.Errorf("result = %+v, want a fast download after one repeat", res)
 		}
 		if want := int64(7_100_000); res.BytesDown != want {
@@ -461,7 +528,7 @@ func TestSpeedRunSurvivesHang(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !res.UploadRepeated || res.UploadMbps < 100 || res.BytesUp > only.UploadBytes {
+		if res.UploadRepeat == nil || res.UploadMbps < 100 || res.BytesUp > only.UploadBytes {
 			t.Errorf("result = %+v, want a fast upload after one repeat, within the limit", res)
 		}
 	})
