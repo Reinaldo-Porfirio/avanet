@@ -1,12 +1,15 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net/netip"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -281,6 +284,29 @@ func TestAgentRunsRequestedSpeedTest(t *testing.T) {
 	}
 	if res.status.LastSpeed == nil {
 		t.Error("status must expose the latest speed test")
+	}
+}
+
+func TestSpeedTestLogKeepsBothMeasurementsOfARepeat(t *testing.T) {
+	var out bytes.Buffer
+	a := &Agent{log: slog.New(slog.NewJSONHandler(&out, nil))}
+	a.logSpeedTest(storage.TriggerScheduled, &domain.SpeedResult{
+		UploadRepeat: &domain.TransferRepeat{
+			First:  domain.TransferRate{Bytes: 100_000, Mbps: 0.25},
+			Second: domain.TransferRate{Bytes: 100_000, Mbps: 50},
+		},
+	})
+
+	var line map[string]any
+	if err := json.Unmarshal(out.Bytes(), &line); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{"first_mbps": 0.25, "first_bytes": 100_000.0, "second_mbps": 50.0, "second_bytes": 100_000.0}
+	if got := line["up_repeat"]; line["up_repeated"] != true || !reflect.DeepEqual(got, want) {
+		t.Errorf("up_repeat = %v, want %v", got, want)
+	}
+	if _, found := line["down_repeat"]; found || line["down_repeated"] != false {
+		t.Errorf("the download was not repeated, log says %v", line)
 	}
 }
 

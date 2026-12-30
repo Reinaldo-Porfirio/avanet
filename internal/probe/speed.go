@@ -103,7 +103,7 @@ func (s Speed) Run(ctx context.Context, limits domain.TransferLimits) (domain.Sp
 
 	down, err := progressive(ctx, limits.DownloadBytes, r.target, r.download, r.reconnect)
 	result.DownloadMbps, result.BytesDown = down.mbps, down.used
-	result.DownloadCapped, result.DownloadRepeated = down.capped, down.repeated
+	result.DownloadCapped, result.DownloadRepeat = down.capped, down.repeat
 	if err != nil {
 		return result, fmt.Errorf("download: %w", err)
 	}
@@ -116,7 +116,7 @@ func (s Speed) Run(ctx context.Context, limits domain.TransferLimits) (domain.Sp
 		return r.upload(ctx, size, overhead)
 	}, r.reconnect)
 	result.UploadMbps, result.BytesUp = up.mbps, up.used
-	result.UploadCapped, result.UploadRepeated = up.capped, up.repeated
+	result.UploadCapped, result.UploadRepeat = up.capped, up.repeat
 	if err != nil {
 		return result, fmt.Errorf("upload: %w", err)
 	}
@@ -183,20 +183,26 @@ type transfer struct {
 	cut      bool // it timed out: mbps is the average of what did arrive
 }
 
+// rate is the transfer as reported to callers.
+func (t transfer) rate() domain.TransferRate {
+	return domain.TransferRate{Bytes: t.bytes, Mbps: t.mbps}
+}
+
 type ladderResult struct {
-	mbps     float64
-	used     int64
-	capped   bool
-	repeated bool
+	mbps   float64
+	used   int64
+	capped bool
+	repeat *domain.TransferRepeat // nil when nothing was repeated
 }
 
 // progressive walks the transfer ladder while the next step fits in limit,
 // stopping at the first transfer that lasts at least the target duration.
 //
 // That last transfer is the result, so a passing problem in it would be taken
-// for the speed of the link. When it stalls or fails, it is repeated once over
-// a new connection, if limit allows, and the faster of the two counts: a stall
-// only ever slows a transfer, while a slow link is slow both times.
+// for the speed of the link. When it looks wrong (see suspicious), it is
+// repeated once over a new connection, if limit allows, and the faster of the
+// two counts: a stall only ever slows a transfer, while a slow link is slow
+// both times.
 func progressive(
 	ctx context.Context, limit int64, target time.Duration,
 	run func(context.Context, int64) (transfer, error), reconnect func(context.Context) error,
@@ -216,15 +222,15 @@ func progressive(
 		if errors.Is(err, ErrServer) {
 			return res, err // it answered, with a refusal: asking again is no use
 		}
-		stalled := err != nil || t.cut || (t.duration >= target && t.mbps < stallShare*fastest)
-		if again := repeatSize(size, limit-res.used); stalled && !res.repeated && again > 0 {
-			res.repeated = true
+		first := attempt{t, err}
+		if again := repeatSize(size, limit-res.used); first.suspicious(target, fastest) && res.repeat == nil && again > 0 {
 			second, secondErr := repeat(ctx, again, run, reconnect)
 			res.used += second.bytes
+			res.repeat = &domain.TransferRepeat{First: t.rate(), Second: second.rate()}
 			if ctx.Err() != nil {
 				return res, ctx.Err()
 			}
-			best := fasterOf(attempt{t, err}, attempt{second, secondErr})
+			best := fasterOf(first, attempt{second, secondErr})
 			t, err = best.transfer, best.err
 		}
 		if err != nil {
@@ -262,6 +268,19 @@ func repeatSize(size, room int64) int64 {
 type attempt struct {
 	transfer
 	err error
+}
+
+// suspicious reports whether a transfer deserves a second look before it is
+// taken for the speed of the link: it failed, timed out, or would end the test
+// at a rate that nothing confirms. fastest is the best rate the same test has
+// reached so far, 0 while no transfer was big enough to trust. Without it a
+// stall and a slow link look the same, and at that point a repeat costs at
+// most 1 MB.
+func (a attempt) suspicious(target time.Duration, fastest float64) bool {
+	if a.err != nil || a.cut {
+		return true
+	}
+	return a.duration >= target && (fastest == 0 || a.mbps < stallShare*fastest)
 }
 
 // fasterOf chooses between a transfer that went wrong and its repeat.
